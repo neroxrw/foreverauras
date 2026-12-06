@@ -2391,6 +2391,9 @@ do
       if gcdEvent and gcdEvent ~= "GCD_UPDATE" and not WeakAuras.IsPaused() then
         RunCooldownWork("gcd", Private.ScanEvents, gcdEvent)
       end
+      -- A timer is not an event: nothing has invalidated this frame's cached
+      -- cooldown reads, which may predate the end of the cooldown.
+      if Private.InvalidateSpellCooldownCache then Private.InvalidateSpellCooldownCache() end
       RunCooldownWork("spells", Private.CheckSpellCooldown, id, GetRuneDuration())
     end,
     Schedule = function(self, expirationTime, id)
@@ -2858,6 +2861,7 @@ do
             end
           end
           detail.numericCooldownsCleared = true
+          detail.publicReady, detail.readyRechecks = nil, nil
         end
         local wandOnly = false
         if detail.notReadyWand then
@@ -2943,8 +2947,16 @@ do
       local time = GetTime();
 
       local spellDetail = self.data[effectiveSpellId]
+      -- The last state announced while cooldowns were restricted. Its numeric
+      -- histories were zeroed on entering restricted tracking, so a cooldown
+      -- that ended before this first readable check compares 0 with 0 below
+      -- and would announce nothing, leaving displays on "on cooldown".
+      local leftRestrictedNotReady = spellDetail.ready == false
       spellDetail.ready = nil
       spellDetail.numericCooldownsCleared = nil
+      if leftRestrictedNotReady then
+        spellDetail.notReadySince, spellDetail.notReadyWand, spellDetail.notReadyGCD, spellDetail.notReadyOwn = nil, nil, nil, nil
+      end
       if not hasanysecretvalues(startTime, duration) and (duration == 0 or startTime == 0) then
         spellDetail.lastReadyAt = time
       end
@@ -2990,6 +3002,28 @@ do
       end
       local ownEnded = spellDetail.ownCooldownEnd and spellDetail.ownCooldownEnd <= time + 0.05
 
+      -- The triggers decide "on cooldown" from the client's own flags
+      -- (GetSpellCooldownData), the numeric histories above from start and
+      -- duration. The two can disagree for a moment: the numeric timer ends
+      -- while the client still reports the cooldown active, so the trigger
+      -- re-run by that change still reads "on cooldown", and the client's
+      -- later update compares 0 with 0 and announces nothing. Announce when
+      -- the client's answer flips, and look again shortly while it lags.
+      local readyData = Private.GetSpellCooldownData(effectiveSpellId, "cooldown", nil, nil, nil, true)
+      local publicReady = readyData and readyData.ready
+      if publicReady ~= nil then
+        if spellDetail.publicReady ~= nil and spellDetail.publicReady ~= publicReady then changed = true end
+        spellDetail.publicReady = publicReady
+      end
+      local numericEnded = not hasanysecretvalues(startTimeCooldown, durationCooldown)
+        and (durationCooldown == 0 or startTimeCooldown + durationCooldown <= time)
+      if publicReady == false and numericEnded and not readyData.paused then
+        spellDetail.readyRechecks = (spellDetail.readyRechecks or 0) + 1
+        if spellDetail.readyRechecks <= 20 then RecheckHandles:Schedule(time + 0.1, effectiveSpellId) end
+      else
+        spellDetail.readyRechecks = nil
+      end
+
       if not WeakAuras.IsPaused() then
         if nowReady and (not endedWandOnly or ownEnded) then
           spellDetail.ownCooldownEnd = nil
@@ -2998,7 +3032,7 @@ do
 
         local recovered = spellDetail.cooldownDataMissing
         if recovered then spellDetail.cooldownDataMissing = nil end
-        if changed or chargesChanged then
+        if changed or chargesChanged or leftRestrictedNotReady then
           self:SendEventsForSpell(effectiveSpellId, "SPELL_COOLDOWN_CHANGED", effectiveSpellId)
         elseif recovered then
           -- The first public observation may also restore the ordinary display.
