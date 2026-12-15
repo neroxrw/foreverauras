@@ -7,6 +7,20 @@ local CreateFrame, hooksecurefunc, TimedHookScript = Private.TimedAPI("SecretAur
 local Display = Private.BlizzardAuraDisplay
 local L = WeakAuras.L
 
+-- On a sample anchored to a protected frame, the animation groups are
+-- forbidden to addon code during combat: Stop/Play on them fails with
+-- "calling 'Stop' on bad self (Attempt to access forbidden object from code
+-- tainted by an AddOn)". That happens when a display unloads in combat (death,
+-- leaving a party, a level-up: ScanForLoads > UnloadDisplays > Collapse > Hide)
+-- and the sample's OnHide stops its animations (issue #254). A refused call
+-- is skipped instead of raising an error.
+local function CallAnimation(animation, method)
+  animation[method](animation)
+end
+local function SafeAnimation(animation, method)
+  pcall(CallAnimation, animation, method)
+end
+
 -- The editor knows which *sample* occupies the last slot of a limited row.
 -- Let Auto text on that sample keep its own anchor but draw under the group,
 -- outside the crop. Neither the live clip nor any native button is changed.
@@ -103,7 +117,7 @@ function Display.CreateSampleNative(parent)
   -- sample gets no HideSample call: its animations stop from OnHide too, and
   -- play again when it is shown.
   button:SetScript("OnHide", function(self)
-    for animation in pairs(self.faAnimations) do animation:Stop() end
+    for animation in pairs(self.faAnimations) do SafeAnimation(animation, "Stop") end
     if self.faRowLabels then
       if WeakAuras.IsOptionsOpen() then
         for frame, home in pairs(self.faRowLabels) do if home then frame:Hide() end end
@@ -113,16 +127,16 @@ function Display.CreateSampleNative(parent)
     end
   end)
   button:SetScript("OnShow", function(self)
-    for animation in pairs(self.faAnimations) do animation:Play() end
+    for animation in pairs(self.faAnimations) do SafeAnimation(animation, "Play") end
     if self.faLabelSlot == "edge" and WeakAuras.IsOptionsOpen() then
       for frame, home in pairs(self.faRowLabels) do if home then frame:Show() end end
     end
   end)
-  function button:AddAuraShownAnimation(animation) self.faAnimations[animation] = true; animation:Play() end
-  function button:RemoveAuraShownAnimation(animation) self.faAnimations[animation] = nil; animation:Stop() end
+  function button:AddAuraShownAnimation(animation) self.faAnimations[animation] = true; SafeAnimation(animation, "Play") end
+  function button:RemoveAuraShownAnimation(animation) self.faAnimations[animation] = nil; SafeAnimation(animation, "Stop") end
   -- Samples play a Start animation once, as a newly assigned aura would.
-  function button:AddAuraAssignedAnimation(animation) self.faAnimations[animation] = true; animation:Play() end
-  function button:RemoveAuraAssignedAnimation(animation) self.faAnimations[animation] = nil; animation:Stop() end
+  function button:AddAuraAssignedAnimation(animation) self.faAnimations[animation] = true; SafeAnimation(animation, "Play") end
+  function button:RemoveAuraAssignedAnimation(animation) self.faAnimations[animation] = nil; SafeAnimation(animation, "Stop") end
   -- Preview the same Blizzard assets as the native bindings, using a public sample type.
   function button:AddDispelTypeTexture(texture, options)
     if options.style == Enum.CustomAuraButtonDispelTypeTextureStyle.PreserveAsset then
@@ -266,8 +280,8 @@ end
 local protectedHideFrame
 local function HideSample(button)
   ResetRowLabels(button)
-  -- Animations are not protected: they stop even when the hide must wait.
-  for animation in pairs(button.faAnimations or {}) do animation:Stop() end
+  -- Animations stop even when the hide must wait; a forbidden one is skipped.
+  for animation in pairs(button.faAnimations or {}) do SafeAnimation(animation, "Stop") end
   if InCombatLockdown() and button:IsProtected() then
     button:SetAlpha(0)
     protectedHides[button] = true
