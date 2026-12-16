@@ -1531,7 +1531,7 @@ end
 
 local function PropertyName(propertyData, property)
   local display = propertyData and propertyData.display
-  if type(display) == "table" then display = table.concat(display, " ") end
+  if type(display) == "table" then display = table.concat(display, " ", 1, 2) end
   return type(display) == "string" and display ~= "" and display or property
 end
 
