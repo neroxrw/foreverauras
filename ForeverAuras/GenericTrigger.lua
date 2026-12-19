@@ -6035,7 +6035,8 @@ function Private.ExpandCustomVariables(variables)
 end
 
 function Private.GetTsuConditionVariablesExpanded(id, triggernum)
-  if events[id][triggernum] and events[id][triggernum].tsuConditionVariables then
+  local event = events[id] and events[id][triggernum]
+  if event and event.tsuConditionVariables then
     Private.ActivateAuraEnvironment(id, nil, nil, nil, true)
     local result = GenericTrigger.GetTsuConditionVariables(id, triggernum)
     Private.ActivateAuraEnvironment(nil)
