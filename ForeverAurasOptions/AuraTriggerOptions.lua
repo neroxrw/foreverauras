@@ -45,13 +45,17 @@ function Editor.Resolve(data, triggernum)
   OptionsPrivate.QueueOptionsRefresh(data.id)
 end
 
-function OptionsPrivate.SaveAuraTrigger(data, triggernum)
+function OptionsPrivate.SaveAuraTrigger(data, triggernum, editedFilter)
   Editor.Resolve(data, triggernum)
   local trigger = data.triggers[triggernum].trigger
   if trigger.type == "secretAura" then
     OptionsPrivate.Private.BlizzardAuraDisplay.InitializeGroupMatchOptions(data, trigger)
   end
-  WeakAuras.Add(data)
+  if editedFilter then
+    OptionsPrivate.Private.AddSharedRowUpdate(data, editedFilter)
+  else
+    WeakAuras.Add(data)
+  end
 end
 
 local hoverControl = {

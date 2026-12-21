@@ -1359,13 +1359,124 @@ local function AddAuraList(container, uidMap, list, categories, expandText)
   end)
 end
 
+-- Restrict the shortcut to pack metadata and spell ID lists. A real
+-- layout or trigger change anywhere in the row keeps both normal passes.
+local groupFields = {preferToUpdate = true, authorMode = true, version = true,
+  semver = true, desc = true, url = true, wagoID = true}
+local iconFields = {triggers = {[1] = {trigger = {auraspellids = true, auraRankSpellIDs = true}}}}
+for key in pairs(groupFields) do iconFields[key] = true end
+
+local function SupportedRowDiff(diff, fields)
+  if diff == nil then return true end
+  if type(diff) ~= "table" or diff == deleted then return false end
+  for key, value in pairs(diff) do
+    local field = fields[key]
+    if not field or field ~= true and not SupportedRowDiff(value, field) then return false end
+  end
+  return true
+end
+
+-- The first pass creates missing displays without parent links. A parked
+-- shared row with the same membership already has every link and button.
+-- Keep those links until final settings are known. This state belongs to
+-- the current import only, even when the coroutine is interrupted.
+local function ExistingFlowMembers(map, uid, data, parked)
+  if data.regionType ~= "group" or not (data.blizzardFlow or parked) then return end
+  local display = OptionsPrivate.Private.BlizzardAuraDisplay
+  local old = WeakAuras.GetData(data.id)
+  if not old or old.uid ~= uid or old.regionType ~= "group" or old.blizzardFlow ~= data.blizzardFlow
+    or map:GetUIDMatch(uid) ~= uid or not display.CanRetainSharedRow
+    or old.blizzardFlowFrames ~= data.blizzardFlowFrames or not SupportedRowDiff(map.map[uid].diff, groupFields)
+    or not OptionsPrivate.GetDisplayButton(old.id) then return end
+  if data.blizzardFlow and not (display.CanRetainSharedRow(old)
+      or parked and parked[old] and not WeakAuras.IsOptionsOpen()) then return end
+  local parent = map:GetParent(uid)
+  if old.parent ~= (parent and map:GetIdFor(parent) or map.rootParent) then return end
+  local children = map:GetChildren(uid)
+  if #children == 0 or #(old.controlledChildren or {}) ~= #children then return end
+  local held = {[uid] = old}
+  for index, childUid in ipairs(children) do
+    local id = map:GetIdFor(childUid)
+    if old.controlledChildren[index] ~= id or map:GetParent(childUid) ~= uid
+      or map:GetUIDMatch(childUid) ~= childUid then return end
+    local child = WeakAuras.GetData(id)
+    if not child or child.uid ~= childUid or child.parent ~= old.id or not OptionsPrivate.GetDisplayButton(id) then return end
+    if data.blizzardFlow then
+      if child.regionType ~= "icon" or not display.Enabled(child)
+        or not SupportedRowDiff(map.map[childUid].diff, iconFields) then return end
+      held[childUid] = child
+    elseif not parked[child] or not SupportedRowDiff(map.map[childUid].diff, groupFields) then
+      -- An ordinary parent can keep its links only when every child is
+      -- a parked row. Each such row still checks its own icons separately.
+      return
+    end
+  end
+  return held
+end
+
+-- Diff ignores some local settings and rounds numbers. Inspect the exact
+-- final settings. "same" keeps the old object. "replace" still uses Add.
+-- Other changes return nil and use the ordinary rebuild.
+local function CompareUpdateData(a, b, depth, fields)
+  if type(a) ~= "table" or type(b) ~= "table" then
+    if a == b then return "same" end
+    if fields == true then return "replace" end
+    return nil
+  end
+  if depth > 32 or getmetatable(a) or getmetatable(b) then return nil end
+  local result = "same"
+  for k, v in pairs(a) do
+    local sub = fields == true or fields and fields[k]
+    local diff = CompareUpdateData(v, b[k], depth + 1, sub)
+    if not diff then return nil end
+    if diff == "replace" then result = diff end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then
+      if fields ~= true and not (fields and fields[k] == true) then return nil end
+      result = "replace"
+    end
+  end
+  return result
+end
+
+local function CompareFlowMember(old, data)
+  if not old or old ~= WeakAuras.GetData(data.id) then return end
+  if old.regionType == "group" then
+    return CompareUpdateData(old, data, 0, groupFields), data
+  end
+  local triggers = data.triggers
+  local first = type(triggers) == "table" and #triggers == 1 and triggers[1]
+  if type(first) == "table" and type(first.trigger) == "table" and first.trigger.type == "secretAura" then
+    return CompareUpdateData(old, data, 0, iconFields), first.trigger
+  end
+end
+
+-- Mouse-up can arrive after submission but before the async job replaces
+-- the controls. An explicit close also clears the choices.
+local function CanChoose(self)
+  return self.pendingData and not self.pendingData.submitted
+end
+
+local function RenderProgress(self)
+  if self.progressBar then
+    self.progressBar:SetProgress(self.progress, self.total)
+  end
+end
+
 local methods = {
   Open = function(self, data, children, target, linkedAuras, sender, callbackFunc)
     -- A new import replaces the open one, which counts as declined.
     if self.callbackFunc then
+      local previous = self.pendingData
       local previousCallback = self.callbackFunc
       self.callbackFunc = nil
       previousCallback(false)
+      -- A decline callback may already have opened a newer request.
+      if self.pendingData and self.pendingData ~= previous then
+        if callbackFunc then callbackFunc(false) end
+        return
+      end
     end
     local optionsWindow =  self.optionsWindow
     local optionsWindowTitle = self.optionsWindow.window
@@ -1393,6 +1504,9 @@ local methods = {
     self.optionsWindow.window = "update"
     self.optionsWindow:UpdateFrameVisible()
 
+    -- An unsupported version can return before rebuilding either comparison.
+    self.matchInfo = nil
+    self.scamCheckResult = nil
     self.pendingData = {
       data = data,
       children = children or {},
@@ -1405,6 +1519,8 @@ local methods = {
     }
     self.callbackFunc = callbackFunc
 
+    -- An older import can still be running when its bar returns to AceGUI.
+    self.progressBar = nil
     self:ReleaseChildren()
     self:AddBasicInformationWidgets(data, sender)
 
@@ -1613,7 +1729,9 @@ local methods = {
         self.userChoices.activeCategories[name] = category.default
 
         button:SetCallback("OnValueChanged", function(_, _, value)
-          self.userChoices.activeCategories[name] = value
+          if CanChoose(self) then
+            self.userChoices.activeCategories[name] = value
+          end
         end)
 
       end
@@ -1622,7 +1740,7 @@ local methods = {
     area:DoLayout()
   end,
   SelectMode = function(self, mode)
-    if self.userChoices.mode == mode then
+    if not CanChoose(self) or self.userChoices.mode == mode then
       return
     end
     self.userChoices.mode = mode
@@ -1639,9 +1757,14 @@ local methods = {
     end
   end,
   Import = function(self)
-    
+    local pendingData = self.pendingData
+    if not CanChoose(self) or not self.userChoices.mode then return end
+    pendingData.submitted = true
     OptionsPrivate.Private:Async({name = "import"}, function()
-      self:ImportImpl()
+      -- The dialog can be closed or replaced before the first async tick.
+      if self.pendingData == pendingData then
+        self:ImportImpl()
+      end
     end)
   end,
   ImportImpl = function(self)
@@ -1656,11 +1779,16 @@ local methods = {
     self.closeButton:SetEnabled(false)
     self.viewCodeButton:SetEnabled(false)
     OptionsPrivate.Private.SetImporting(true)
+    local display = OptionsPrivate.Private.BlizzardAuraDisplay
+    local parked = userChoices.mode == "update" and display and display.ParkedRowsForUpdate
+      and display.ParkedRowsForUpdate()
     coroutine.yield(10, "init")
-    -- Adjust UI
-    self:ReleaseChildren()
-    self:AddBasicInformationWidgets(pendingData.data, pendingData.sender)
-    self:AddProgressWidgets()
+    -- Leave the newer comparison intact if another request took the window.
+    if self.pendingData == pendingData then
+      self:ReleaseChildren()
+      self:AddBasicInformationWidgets(pendingData.data, pendingData.sender)
+      self:AddProgressWidgets()
+    end
 
     ---@type {uid: uid, data: auraData, source: string}[]
     local copies = {}
@@ -1808,7 +1936,7 @@ local methods = {
       end
 
       coroutine.yield(10, "prep done")
-      local phase2Order = {}
+      local phase2Order = { parked = parked }
       self:UpdatePhase1(structureUidMap, structureUidMap:GetRootUID(), GetPhase1Data, phase2Order)
       self:SetMinimumProgress(16 * onePhaseProgress)
       coroutine.yield(10, " phase 1 done")
@@ -2040,15 +2168,21 @@ local methods = {
     return false
   end,
   UpdatePhase1 = function(self, structureUidMap, uid, GetPhase1Data, phase2Order)
-    local matched = structureUidMap:GetUIDMatch(uid)
-
     tinsert(phase2Order, uid)
     local data = GetPhase1Data(uid)
     data.preferToUpdate = true
     data.authorMode = nil
 
-    WeakAuras.Add(data)
-    WeakAuras.NewDisplayButton(data, true)
+    local held = ExistingFlowMembers(structureUidMap, uid, data, phase2Order.parked)
+    if held then
+      phase2Order.held = phase2Order.held or {}
+      for memberUid, current in pairs(held) do phase2Order.held[memberUid] = current end
+      OptionsPrivate.Private.TimeMachine:DestroyTheUniverse(data.id)
+    end
+    if not (phase2Order.held and phase2Order.held[uid]) then
+      WeakAuras.Add(data)
+      WeakAuras.NewDisplayButton(data, true)
+    end
     self:IncProgress10()
     coroutine.yield(1, "adding phase 1 data")
 
@@ -2061,13 +2195,33 @@ local methods = {
     end
   end,
   UpdatePhase2 = function(self, structureUidMap, GetPhase2Data, phase2Order, copies, FinalizePlacement)
+    local private, restore = OptionsPrivate.Private
     for i = #phase2Order, 1, -1 do
       local uid = phase2Order[i]
       local data = GetPhase2Data(uid)
       FinalizePlacement(uid, data)
       data.preferToUpdate = true
       data.authorMode = nil
-      WeakAuras.Add(data)
+      local old = phase2Order.held and phase2Order.held[uid]
+      local diff, replacement = CompareFlowMember(old, data)
+      if diff ~= "same" and data.regionType == "icon" and data.parent
+        and private.loaded and private.loaded[data.id] and not WeakAuras.IsOptionsOpen() then
+        local current = WeakAuras.GetData(data.id)
+        if current and current.uid == data.uid then
+          restore = restore or {}
+          restore[#restore + 1] = data
+        end
+      end
+      if diff == "same" then
+        data = old
+      elseif diff == "replace" and (data.blizzardFlow or data.regionType == "icon") then
+        OptionsPrivate.Private.AddSharedRowUpdate(data, replacement, phase2Order.parked)
+      else
+        WeakAuras.Add(data)
+      end
+      -- Run the usual load scan and button setup with final settings, even
+      -- if a button disappeared while the first pass yielded.
+      if old then WeakAuras.NewDisplayButton(data, true) end
       table.insert(copies, {uid = uid, data = CopyTable(data), source = "update"})
       local button = OptionsPrivate.GetDisplayButton(data.id)
       button:SetData(data)
@@ -2095,6 +2249,12 @@ local methods = {
       local data = OptionsPrivate.Private.GetDataByUID(uid)
       local displayButton = OptionsPrivate.GetDisplayButton(data.id)
       displayButton:UpdateOffset()
+    end
+    if restore then
+      local plans = {}
+      for _, data in ipairs(restore) do
+        if private.RestoreImportedRowMember(data, plans) then coroutine.yield() end
+      end
     end
   end,
   ImportPhase1 = function(self, uidMap, uid, phase2Order)
@@ -2164,7 +2324,7 @@ local methods = {
     self.progress = 0
     self.total = total
     self.minProgress = nil
-    self.progressBar:SetProgress(self.progress, self.total)
+    RenderProgress(self)
   end,
   IncProgress = function(self)
     if self.minProgress and self.progress + 10 < self.minProgress then
@@ -2172,7 +2332,7 @@ local methods = {
     else
       self.progress = self.progress + 1
     end
-    self.progressBar:SetProgress(self.progress, self.total)
+    RenderProgress(self)
   end,
   IncProgress10 = function(self)
     if self.minProgress and self.progress + 10 < self.minProgress then
@@ -2180,20 +2340,27 @@ local methods = {
     else
       self.progress = self.progress + 10
     end
-    self.progressBar:SetProgress(self.progress, self.total)
+    RenderProgress(self)
   end,
   SetMinimumProgress = function(self, minProgress)
     self.minProgress = minProgress
   end,
   SetMaxProgress = function(self)
     self.progress = self.total
-    self.progressBar:SetProgress(self.progress, self.total)
+    RenderProgress(self)
   end,
   Close = function(self, success, id)
-    self.optionsWindow.window = "default";
-    self.optionsWindow:UpdateFrameVisible()
     local callbackFunc = self.callbackFunc
     self.callbackFunc = nil
+    -- The dialog is reused. Drop both packs and their differences before
+    -- a callback can open another import. Running imports keep their locals.
+    self.pendingData = nil
+    self.matchInfo = nil
+    self.userChoices = nil
+    self.scamCheckResult = nil
+    self.progressBar = nil
+    self.optionsWindow.window = "default";
+    self.optionsWindow:UpdateFrameVisible()
     if callbackFunc then
       callbackFunc(success, id)
     end

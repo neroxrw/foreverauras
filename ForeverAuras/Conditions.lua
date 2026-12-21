@@ -13,6 +13,8 @@ local timer = WeakAuras.timer
 
 -- Dynamic Condition functions to run. keyed on event and uid
 local dynamicConditions = {};
+-- Reverse index for load changes. Only UIDs with dynamic events own a set.
+local subscribedEvents = {}
 
 -- Global Dynamic Condition Funcs, keyed on the event
 local globalDynamicConditionFuncs = {};
@@ -34,9 +36,7 @@ local function OnDelete(_, uid)
   end
   conditionChecksTimers.recheckHandle[uid] = nil
 
-  for _, funcs in pairs(dynamicConditions) do
-    funcs[uid] = nil
-  end
+  Private.UnregisterForGlobalConditions(uid)
 end
 
 Private.callbacks:RegisterCallback("Delete", OnDelete)
@@ -2317,6 +2317,20 @@ end
 
 local registeredGlobalFunctions = {};
 
+local function SubscribeCondition(uid, event, register)
+  if not dynamicConditions[event] then
+    register[event] = true
+    dynamicConditions[event] = {}
+  end
+  dynamicConditions[event][uid] = true
+  local events = subscribedEvents[uid]
+  if not events then
+    events = {}
+    subscribedEvents[uid] = events
+  end
+  events[event] = true
+end
+
 local function EvaluateCheckForRegisterForGlobalConditions(uid, check, allConditionsTemplate, register)
   local trigger = check and check.trigger;
   local variable = check and check.variable;
@@ -2330,22 +2344,14 @@ local function EvaluateCheckForRegisterForGlobalConditions(uid, check, allCondit
   elseif trigger == -1 and variable == "customcheck" then
     if check.op then
       for event in string.gmatch(check.op, "[%w_:]+") do
-        if (not dynamicConditions[event]) then
-          register[event] = true;
-          dynamicConditions[event] = {};
-        end
-        dynamicConditions[event][uid] = true;
+        SubscribeCondition(uid, event, register)
       end
     end
   elseif (trigger and variable) then
     local conditionTemplate = allConditionsTemplate[trigger] and allConditionsTemplate[trigger][variable];
     if (conditionTemplate and conditionTemplate.events) then
       for _, event in ipairs(conditionTemplate.events) do
-        if (not dynamicConditions[event]) then
-          register[event] = true;
-          dynamicConditions[event] = {};
-        end
-        dynamicConditions[event][uid] = true;
+        SubscribeCondition(uid, event, register)
       end
 
       if (conditionTemplate.globalStateUpdate and not registeredGlobalFunctions[variable]) then
@@ -2372,11 +2378,12 @@ end
 
 function Private.RegisterForGlobalConditions(uid)
   local data = Private.GetDataByUID(uid);
-  for event, conditionFunctions in pairs(dynamicConditions) do
-    conditionFunctions[uid] = nil;
+  if not NeedsConditionTemplatesOnLoad(data) then
+    Private.UnregisterForGlobalConditions(uid)
+    return
   end
-
-  if not NeedsConditionTemplatesOnLoad(data) then return end
+  local previous = subscribedEvents[uid]
+  subscribedEvents[uid] = nil
 
   local register = {};
   local allConditionsTemplate = Private.GetTriggerConditions(data);
@@ -2386,6 +2393,9 @@ function Private.RegisterForGlobalConditions(uid)
     EvaluateCheckForRegisterForGlobalConditions(uid, condition.check, allConditionsTemplate, register);
   end
 
+  -- Keep identical subscriptions live across edits without unregistering
+  -- and re-registering their frames or re-running global state callbacks.
+  if previous then Private.UnregisterForGlobalConditions(uid, previous) end
   if (next(register) and not dynamicConditionsFrame) then
     dynamicConditionsFrame = CreateFrame("Frame");
     dynamicConditionsFrame:SetScript("OnEvent", handleDynamicConditions);
@@ -2417,10 +2427,15 @@ function Private.RegisterForGlobalConditions(uid)
   end
 end
 
-function Private.UnregisterForGlobalConditions(uid)
-  for event, condFuncs in pairs(dynamicConditions) do
-    condFuncs[uid] = nil;
-    if next(condFuncs) == nil then
+function Private.UnregisterForGlobalConditions(uid, previous)
+  local events = previous or subscribedEvents[uid]
+  if not events then return end
+  if not previous then subscribedEvents[uid] = nil end
+  local keep = subscribedEvents[uid]
+  for event in pairs(events) do
+    local condFuncs = dynamicConditions[event]
+    if condFuncs and not (keep and keep[event]) then condFuncs[uid] = nil end
+    if condFuncs and not next(condFuncs) then
       local unitEvent, unit = event:match("([^:]+):([^:]+)")
       if unitEvent and unit then
         unit = unit:lower()
@@ -2452,6 +2467,7 @@ function Private.UnloadAllConditions()
   wipe(conditionChecksTimers.recheckHandle)
 
   dynamicConditions = {}
+  subscribedEvents = {}
   if dynamicConditionsFrame then
     dynamicConditionsFrame:UnregisterAllEvents()
     for _, frame in pairs(dynamicConditionsFrame.units) do
@@ -2469,6 +2485,7 @@ end
 
 -- ForeverAuras 1.2.4 (Dan's session-long growth): the file's own tables are memory scan roots (/fa memscan), resolved to the CURRENT table only when the scan runs (Astra's dev.1 review: a saved reference would pin a table a reset has replaced)
 Private.memoryRootAccessors = Private.memoryRootAccessors or {}
+Private.memoryRootAccessors["Conditions: subscribedEvents"] = function() return subscribedEvents end
 Private.memoryRootAccessors["Conditions: dynamicConditions"] = function() return dynamicConditions end
 Private.memoryRootAccessors["Conditions: globalDynamicConditionFuncs"] = function() return globalDynamicConditionFuncs end
 Private.memoryRootAccessors["Conditions: checkConditions"] = function() return checkConditions end

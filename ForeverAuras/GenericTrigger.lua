@@ -3583,7 +3583,7 @@ do
             gcdSpellName = name;
             gcdSpellIcon = icon;
             if not WeakAuras.IsPaused() then
-              RunCooldownWork("gcd", Private.ScanEvents, "GCD_UPDATE")
+              RunCooldownWork("gcdSent", Private.ScanEvents, "GCD_UPDATE")
             end
           end
         end
@@ -4282,7 +4282,9 @@ do
     if not WeakAuras.IsPaused() and (gcdEvent or not skipItems) then
       if timing then started, accounted = timing.Begin() end
       Private.ScanEvents(gcdEvent or "GCD_UPDATE")
-      if timing then timing.Finish("gcd", started, accounted) end
+      if timing then
+        timing.Finish("gcd", started, accounted, spell and "gcdNamed" or skipItems and "gcdQuiet" or "gcdFull")
+      end
     end
     if timing then timing.Finish("other", readyStart, readyAccounted) end
     return true

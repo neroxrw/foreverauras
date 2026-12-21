@@ -244,7 +244,16 @@ local function GetOptions(data, triggernum)
     OptionsPrivate.CreateAuraSpellOptions(options, data, triggernum, size,
       not names, false, prefix, order, flag, storageKey, inputName,
       nil,
-      false, function() return Enabled(trigger) end)
+      false, function() return Enabled(trigger) end, function()
+        -- Only these two inputs change membership without changing artwork,
+        -- layout, sort, unit or the base aura filter.
+        local idsOnly = storageKey == "auraspellids" or storageKey == "auraRankSpellIDs"
+        OptionsPrivate.SaveAuraTrigger(data, triggernum, idsOnly and trigger or nil)
+        -- Bulk edits must keep the editor's normal per-frame budget.
+        if OptionsPrivate.GetPickedDisplay() == data then display.FlushSpellEdit(data) end
+        WeakAuras.UpdateThumbnail(data)
+        WeakAuras.ClearAndUpdateOptions(data.id)
+      end)
     -- Unlike Legacy, these values are also sent to Blizzard's native filters.
     for i = 1, size do
       options[prefix .. i].validate = function(_, value)

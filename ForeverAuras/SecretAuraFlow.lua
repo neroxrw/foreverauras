@@ -480,6 +480,7 @@ local function TrackEnabled(container)
     local was
     if counting then
       was = self.faEnabled
+      if Private.HitchReaderWrite then Private.HitchReaderWrite(self, false) end
       if self.faPending ~= nil then Private.HitchOp("list asked again after a refused write", self.faOwnerId, self.faRole) end
       Private.HitchOp(enabled and "list on asked" or "list off asked", self.faOwnerId, self.faRole)
     end
@@ -487,6 +488,7 @@ local function TrackEnabled(container)
     local result = setEnabled(self, enabled)
     self.faEnabled, self.faPending = enabled, nil
     if counting then
+      if enabled and Private.HitchReaderWrite then Private.HitchReaderWrite(self, true) end
       Private.HitchOp(was == enabled and (enabled and "list on accepted, already on" or "list off accepted, already off")
         or was == nil and (enabled and "list on accepted, state was not known" or "list off accepted, state was not known")
         or (enabled and "list on accepted, was off" or "list off accepted, was on"), self.faOwnerId, self.faRole)
@@ -2855,8 +2857,9 @@ end
 -- selection outline use) is moved onto its preview icons, as a Dynamic Group
 -- moves its children onto the nameplate stand-in. The display's own anchor is
 -- kept and put back when the preview ends or the group stops using frames.
+local deferredPreview = setmetatable({}, {__mode = "k"})
 local function MovePreviewRegion(region, button)
-  if not (region.SetAnchor and region.SetOffset) then return end
+  if InCombatLockdown() or not (region.SetAnchor and region.SetOffset) or Locked(region) then return end
   -- Anchored anywhere else, the anchor is the display's own (set again by
   -- the editor after a change), so it is the one to keep.
   -- Only an anchor that is not one of the preview samples is the display's own.
@@ -2864,6 +2867,8 @@ local function MovePreviewRegion(region, button)
     region.flowPreviewSaved = {region.anchorPoint, region.relativeTo, region.relativePoint,
       region.GetXOffset and region:GetXOffset() or 0, region.GetYOffset and region:GetYOffset() or 0}
   end
+  deferredPreview[region] = nil
+  if region.flowPreviewSaved then region.flowPreviewSaved.sample = button end
   region:SetAnchor("TOPLEFT", button, "TOPLEFT")
   region:SetOffset(0, 0)
 end
@@ -2871,9 +2876,31 @@ end
 function Display.RestorePreviewRegion(region)
   local saved = region and region.flowPreviewSaved
   if not saved then return end
-  region.flowPreviewSaved = nil
+  -- Activation can run before the restriction-end handler. Only retry a
+  -- deferred restore for the same main region that owned the preview.
+  if deferredPreview[region] then
+    local entry = Private.regions[region.id]
+    if not entry or entry.region ~= region then
+      deferredPreview[region] = nil
+      region.flowPreviewSaved = nil
+      return
+    end
+  end
+  -- SetAnchor and SetOffset both clear points and update their cached values
+  -- before the client accepts the move. Leave both untouched during lockdown.
+  if Busy(region) or (saved[2] and Busy(saved[2])) then
+    deferredPreview[region] = true
+    return
+  end
+  deferredPreview[region] = nil
+  -- A live placement or a newer edit takes precedence over the old preview.
+  if saved.sample and region.relativeTo ~= saved.sample then
+    region.flowPreviewSaved = nil
+    return
+  end
   if saved[1] and saved[2] then region:SetAnchor(saved[1], saved[2], saved[3]) end
   region:SetOffset(saved[4], saved[5])
+  region.flowPreviewSaved = nil
 end
 
 -- The group's own editor box: its frame is placed by the addon on the frame
@@ -4510,6 +4537,7 @@ combatWatcher:RegisterEvent("PLAYER_REGEN_ENABLED")
 combatWatcher:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
 combatWatcher:SetScript("OnEvent", function(_, event)
   if InCombatLockdown() or (event == "ADDON_RESTRICTION_STATE_CHANGED" and RestrictedNow()) then return end
+  for region in pairs(deferredPreview) do Display.RestorePreviewRegion(region) end
   if pendingLegacyJoinMode ~= nil and not RestrictedNow() then QueueLegacyJoinMode(pendingLegacyJoinMode, afterCombat) end
   if not next(afterCombat) then return end
   local groups = afterCombat

@@ -2497,9 +2497,14 @@ local function EventHandler(frame, event, arg1, arg2, ...)
   elseif event == "ADDON_RESTRICTION_STATE_CHANGED" then
     local restrictionType, restrictionState = arg1, arg2
     if restrictionState == Enum.AddOnRestrictionState.Inactive then
+      -- A visit can skip both filters or use restricted spell lookups.
+      -- Count units only during a hitch capture, never individual buffs.
+      local visits = Private.HitchCounting and Private.HitchCounting() and 0
       for unit in pairs(matchData) do
         ScanUnit(time, unit)
+        if visits then visits = visits + 1 end
       end
+      if visits and visits > 0 then Private.HitchCount("Legacy restriction unit visits", visits) end
     end
   elseif event == "RAID_TARGET_UPDATE" then
     ScanRaidMarkScanFunc(matchDataChanged)
@@ -4083,12 +4088,15 @@ local function ReleaseUID(unit)
   if issecretvalue(unit) then return end
   local guid = unitToGuid[unit]
   if guid then
-    guidToUnit[guid][unit] = nil
+    unitToGuid[unit] = nil
+    local units = guidToUnit[guid]
+    units[unit] = nil
+    if not next(units) then guidToUnit[guid] = nil end
   end
 end
 
 local function SetUID(guid, unit)
-  if hasanysecretvalues(guid, unit) then return end
+  if hasanysecretvalues(guid, unit) or unitToGuid[unit] == guid then return end
   ReleaseUID(unit)
 
   unitToGuid[unit] = guid
@@ -4103,8 +4111,8 @@ local function GetUnit(guid)
   for unit in pairs(guidToUnit[guid]) do
     if UnitGUID(unit) == guid then
       return unit
-    else
-      guidToUnit[guid][unit] = nil
+    elseif unitToGuid[unit] == guid then
+      ReleaseUID(unit)
     end
   end
 end
@@ -4580,6 +4588,8 @@ function BuffTrigger.HandleMultiEvent(frame, event, ...)
       end
     end
     wipe(matchDataMulti)
+    wipe(unitToGuid)
+    wipe(guidToUnit)
   end
   Private.StopProfileSystem(system)
 end

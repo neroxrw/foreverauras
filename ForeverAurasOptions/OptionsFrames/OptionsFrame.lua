@@ -211,6 +211,13 @@ function OptionsPrivate.CreateFrame()
     for id, data in pairs(OptionsPrivate.Private.regions) do
       if data.region then
         data.region:Collapse()
+        -- A display that is unloaded on close can otherwise stay anchored
+        -- to an editor sample until it first loads in combat.
+        if data.region.flowPreviewSaved then
+          local display = OptionsPrivate.Private.BlizzardAuraDisplay
+          if data.region.secretAuraSamplesActive then display.HidePreview(data.region) end
+          display.RestorePreviewRegion(data.region)
+        end
         data.region:OptionsClosed()
         if OptionsPrivate.Private.clones[id] then
           for _, cloneRegion in pairs(OptionsPrivate.Private.clones[id]) do

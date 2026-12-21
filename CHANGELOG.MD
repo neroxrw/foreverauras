@@ -1,64 +1,103 @@
 # Changelog
 ## VERSIONS
+## 1.4.75
+Aura (Modern):
+- Keep compatible player rows sharing scans after spell ID edits and pack updates
+- Preserve shared scans when resizing the window or changing UI scale
+- Keep icons updating during a combat resize and realign rows after combat
+
+Imports:
+- Restore missing Modern icons when combat interrupts a pack update
+- Prevent late clicks from changing submitted import choices
+- Stop older imports from overwriting a newer preview
+
+Clones:
+- Hide old clones when rebuilding an aura
+- Clear stale custom text when reusing a clone
+
+Performance:
+- Reduce setup work for Smart Group and nameplate auras
+- Skip redundant updates for unchanged single-trigger clones
+- Reduce temporary memory use for timers, Dynamic Groups and roster updates
+- Release unused import and history data sooner
+
+## 1.4.74
+Aura (Modern):
+- Share aura scans across more Smart Group trackers with 2 to 8 spells
+- Share scans across compatible player rows with different caster filters
+- Share scans across raid-frame icons with matching class filters
+- Show icons and glows in Dynamic Groups using Group by Frame on unit frames
+- Fix reverse sorting in shared buff grids
+
+Options:
+- Fix missing icons when combat interrupts a spell ID edit
+- Restore aura previews when reopening the editor
+- Fix blocked actions when a previewed icon loads in combat
+
+Performance:
+- Reduce setup work for Smart Group icons
+- Skip unnecessary condition and trigger updates when auras load or unload
+- Free expired clone data and unused spell cooldown data sooner
+
 ## 1.4.73
 - Share buff scans across more Smart Group trackers, including rows with rectangular icons
 - Keep sharing when compatible icons use different text sizes or omit the caster name
 - Fix shared tracking falling back to separate scans when icon size or UI scale changes during setup
 
 ## 1.4.71
-Aura (Modern) (3):
+Aura (Modern):
 - Improve shared buff tracking after reloading inside an instance
 - Restore shared Buff Tracker scans when the group reforms
 - Share buff scans between compatible Smart Group icons and raid-frame reminders
 
-Performance (2):
+Performance:
 - Spread Smart Group setup across frames when entering a raid
 - Skip unnecessary buff refreshes when repositioning raid-frame reminders after combat
 
 ## 1.4.69
-Aura (Modern) (2):
+Aura (Modern):
 - Restore buff sharing for eligible rows with outdated group class settings
 - Fix delayed icons after a display change when text measurement fails
 
-Performance (3):
+Performance:
 - Avoid redundant raid frame aura refreshes when leaving combat
 - Reduce work when finding unit frames in large UIs
 - Reuse group member names and class colours when changing zones
 
 ## 1.4.68
-Aura (Modern) (1):
+Aura (Modern):
 - Fix a freeze when logging in or entering an instance with a group spell tracker
 
 ## 1.4.67
-Spell Cooldowns (3):
+Spell Cooldowns:
 - Enable cooldown pings by default on supported spell icons
 
-Aura (Modern) (2):
+Aura (Modern):
 - Fix missing debuff icons when nameplates are reused in combat
 - Stop tracking departed enemies while the editor is open
 
-Performance (3):
+Performance:
 - Create fewer frames when loading nameplate icons
 - Skip unnecessary layout updates when nameplates disappear
 - Reduce repeated target checks in Unit Characteristics triggers
 
 ## 1.4.66
-Aura (Modern) (4):
+Aura (Modern):
 - Fix missing Total Duration = 0 bars at some UI scales
 - Update permanent aura lists after UI scale or resolution changes
 - Fix row clipping when alerts appear above a capped list
 - Improve setup warnings and recovery for permanent aura lists
 
-Performance (2):
+Performance:
 - Create fewer frames when loading named group bars
 - Skip redundant raid roster lookups on player health updates
 
 ## 1.4.65
-Performance (2):
+Performance:
 - Share buff checks per player in compatible Smart Group rows while keeping spell priority
 - Skip duplicate buff checks for some Show Always reminders
 
-Aura (Modern) (1):
+Aura (Modern):
 - Hide icons when the game refuses a Total Duration or Remaining Time filter
 
 ## 1.4.64
@@ -67,14 +106,14 @@ Highlights
 - Glows, borders and "Any of" conditions on Aura (Modern) displays behave as configured
 - Less work when combat ends and when the options are closed
 
-Names (5):
+Names:
 - Add Name Format (Default, First Name, Surname, Full Name) and class colour for player names in text
 - Apply it to cast source and target, Aura (Legacy) caster and unit, Health, Power, Unit Characteristics, Threat and player GUIDs
 - Fix an Aura (Legacy) caster name staying on the previous group member
 - Fix Smart Group name filters missing players whose surname is returned separately
 - Give a newly typed %unit the same class colour default as %1.unit
 
-Aura (Modern) (6):
+Aura (Modern):
 - Keep Unit Count and Match Count rules removable after another filter is enabled
 - Keep hover explanations when bars and icons are selected together
 - Fix a Remaining Time glow showing without its icon
@@ -82,7 +121,7 @@ Aura (Modern) (6):
 - Fix a condition being unable to show a border that starts hidden
 - A glow condition on Remaining Time with an unsupported comparison no longer stays on permanently
 
-Performance (7):
+Performance:
 - Stop creating highlight frames for displays that have no conditions
 - Skip repeated permission checks while condition changes wait for combat to end
 - Reuse unavailable-member checks within one combat-exit pass

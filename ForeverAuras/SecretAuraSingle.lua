@@ -1373,8 +1373,8 @@ local function UnitPresenceClip(missing, region, data, filter, candidates, group
 end
 
 -- One existing raid-frame Missing icon can use an independent native
--- slot on a group clone reader. The tracker keeps its eight separate
--- priorities. Neither side ever needs the other to load or stay loaded.
+-- slot on a group clone reader. Each selector keeps its own priority.
+-- Neither side ever needs the other to load or stay loaded.
 do
   local key = "FARaidReminder"
   local _, _, _, timer = Private.TimedAPI("Modern reminder sharing")
@@ -1535,12 +1535,27 @@ do
 
   -- One new slot per turn, outside combat and aura restrictions. Adding
   -- a slot refreshes its host. Do not build a raid of slots in one pass.
+  -- Offer a new slot only on a complete tracker for this unit. Recheck
+  -- on both sides of the native update. A late selector can still be
+  -- isolated, paused or parked even if the group itself is visible.
+  local function Complete(b)
+    local s = b.owner
+    if b.n ~= #s.members or s.buckets[b.unit] ~= b then return false end
+    for i = 1, b.n do
+      local row = s.rows[i]
+      local e = row and row.entries[b.unit]
+      if not e or not row.shown or row.shared ~= s or e.bucket ~= b
+        or not e.active or not e.enabled or e.labelPaused then return false end
+    end
+    return true
+  end
+
   local function Eligible(b, m)
-    return b and m and b.n == 8 and not b.reminder and not b.reminderFailed and not pendingPark[b]
+    return b and m and not b.reminder and not b.reminderFailed and not pendingPark[b]
       and not m.sharedReminder and not retry[m] and not b.owner.busy and not b.owner.cancelled
       and not b.owner.collecting and b.host.faEnabled and b.host.faPending == nil
       and m.active and m.reminderCandidates and m.boundUnit == b.unit
-      and m.container.faEnabled and m.container.faPending == nil
+      and m.container.faEnabled and m.container.faPending == nil and Complete(b)
   end
 
   local function Pump()
@@ -1602,7 +1617,7 @@ do
       if offered[unit] == b then offered[unit] = nil end
       if prepared == b then revision = nil end
       if b.reminder then Release(b.reminder, true) end
-    elseif not b.reminderFailed and b.n == 8 and not b.reminder
+    elseif not b.reminderFailed and b.n == #b.owner.members and not b.reminder
       and (not offered[unit] or offered[unit] == b) and (prepared ~= b or not revision) then
       offered[unit] = b
       Queue(unit)
@@ -4883,13 +4898,15 @@ function Display.RefreshSingle(instance, unit, shown, force)
     Display.RefreshSingleContent(instance, unit, shown, force)
     -- A protected but accessible shared reminder can keep tracking its
     -- current member. Only the frame-discovery caller may defer placement
-    -- alone. A hidden, pending, changed or inaccessible instance still owes
-    -- the full content retry, including on an earlier refused write.
+    -- alone. A denied clip or spare reader still owes content for this
+    -- member. A pending, changed or failed binding needs the full retry.
     if shown and not force and missing.sharedReminder and missing.boundUnit == unit
-      and Display.FrameReminderLive(missing) and container.faEnabled == false
-      and container.faPending == nil and missing.restoreReader == nil
-      and not Display.Locked(container) and not Display.Locked(missing.clip) then
-      return false, "placement"
+      and missing.restoreReader == nil and Display.FrameReminderLive(missing) then
+      if Display.Locked(container) then return false, "member" end
+      if container.faEnabled == false and container.faPending == nil then
+        if Display.Locked(missing.clip) then return false, "member" end
+        return false, "placement"
+      end
     end
     return false -- keep the full unit refresh pending until layout is writable
   end

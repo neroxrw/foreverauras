@@ -142,7 +142,11 @@ local hitch = {active = false, threshold = 30, touched = {}, events = {}, counts
 local cooldownTiming = {}
 do
   local fields = {"spells", "listeners", "items", "gcd", "flags", "other", "sum",
-    "readyCalls", "fullVisits", "singleVisits", "reads", "queries"}
+    "readyCalls", "fullVisits", "singleVisits", "reads", "queries",
+    "gcdSent", "gcdNamed", "gcdFull", "gcdQuiet", "gcdOther",
+    "sentCalls", "namedCalls", "fullCalls", "quietCalls", "otherCalls"}
+  local gcdCalls = {gcdSent = "sentCalls", gcdNamed = "namedCalls", gcdFull = "fullCalls",
+    gcdQuiet = "quietCalls", gcdOther = "otherCalls"}
   local function NewRow()
     local row = {}
     for _, field in ipairs(fields) do row[field] = 0 end
@@ -151,14 +155,22 @@ do
 
   function cooldownTiming.Start()
     local current = NewRow()
-    local capture = {current = current, total = NewRow(), worst = NewRow(), open = 0, interrupted = 0}
+    local capture = {current = current, total = NewRow(), worst = NewRow(),
+      withCast = NewRow(), open = 0, interrupted = 0}
     function capture.Begin()
       capture.open = capture.open + 1
       return debugprofilestop(), current.sum
     end
-    function capture.Finish(kind, started, accounted)
+    function capture.Finish(kind, started, accounted, source)
       if Private.cooldownHitchTiming ~= capture then return end
       local ms = math.max(0, debugprofilestop() - started - (current.sum - accounted))
+      if kind == "gcdSent" then kind, source = "gcd", "gcdSent" end
+      if kind == "gcd" then
+        source = source or "gcdOther"
+        local key = gcdCalls[source]
+        current[key] = current[key] + 1
+        current[source] = current[source] + ms
+      end
       current[kind] = current[kind] + ms
       current.sum = current.sum + ms
       if kind == "other" then current.readyCalls = current.readyCalls + 1 end
@@ -177,14 +189,17 @@ do
     row.reads = counts["cooldown spell read"] or 0
     row.queries = counts["cooldown base query"] or 0
     if row.sum == 0 and row.readyCalls == 0 and capture.open == 0
+      and row.sentCalls == 0 and row.otherCalls == 0
       and row.fullVisits == 0 and row.singleVisits == 0 and row.reads == 0 and row.queries == 0 then return end
     if capture.open ~= 0 then
       -- A callback may have raised an error. Only complete intervals enter the report.
       if snap then capture.interrupted = capture.interrupted + 1 end
     elseif snap then
       local isWorst = row.sum > capture.worst.sum
+      local withCast = hitch.events["cast:player"] and capture.withCast
       for _, field in ipairs(fields) do
         capture.total[field] = capture.total[field] + row[field]
+        if withCast then withCast[field] = withCast[field] + row[field] end
         if isWorst then capture.worst[field] = row[field] end
       end
       if isWorst then capture.wall, capture.hitchId = snap.frameMs, snap.sampleId end
@@ -207,6 +222,16 @@ do
           row.readyCalls, row.fullVisits, row.singleVisits, row.reads, row.queries))
     end
     PrintRow("total (all complete frames)", capture.total)
+    local total, cast = capture.total, capture.withCast
+    if total.sum > 0 or total.readyCalls > 0 or total.sentCalls > 0 or total.otherCalls > 0 then
+      prettyPrint(("Cooldown intervals with / without player cast success | ms %.1f/%.1f | ready calls %d/%d | full visits %d/%d | single visits %d/%d | GCD ms %.1f/%.1f")
+        :format(cast.sum, total.sum - cast.sum, cast.readyCalls, total.readyCalls - cast.readyCalls,
+          cast.fullVisits, total.fullVisits - cast.fullVisits, cast.singleVisits, total.singleVisits - cast.singleVisits,
+          cast.gcd, total.gcd - cast.gcd))
+      prettyPrint(("GCD listener dispatches (calls/ms) | sent %d/%.1f | named %d/%.1f | full %d/%.1f | quiet %d/%.1f | other %d/%.1f")
+        :format(total.sentCalls, total.gcdSent, total.namedCalls, total.gcdNamed, total.fullCalls, total.gcdFull,
+          total.quietCalls, total.gcdQuiet, total.otherCalls, total.gcdOther))
+    end
     if capture.wall then
       local id = capture.hitchId and ("hitch #" .. capture.hitchId .. ", ") or ""
       PrintRow(("slowest cooldown interval (%s%.1fms frame)"):format(id, capture.wall), capture.worst)
@@ -241,6 +266,13 @@ end
 local hitchCause, hitchCauseIsScan
 function Private.HitchOp(what, id, role, n)
   if not hitch.active then return end
+  if hitch.report then
+    if what == "list created" then Private.HitchCount("list created", n)
+    elseif what == "list refresh asked" then Private.HitchCount("refresh requests", n)
+    elseif what == "list refresh returned" then Private.HitchCount("refresh returns", n)
+    elseif what == "owed full unit refresh attempted" then Private.HitchCount("deferred refresh attempts", n) end
+  end
+  if hitch.compact then return end
   local cause = hitchCause == nil and "cause not recorded" or hitchCauseIsScan and ("load scan on " .. tostring(hitchCause)) or ("on " .. tostring(hitchCause))
   local name = "ops: " .. what .. " | " .. tostring(id) .. (role and (" [" .. role .. "]") or "") .. " | " .. cause
   hitch.counts[name] = (hitch.counts[name] or 0) + (n or 1)
@@ -559,23 +591,237 @@ local function RecordCounts(list, counts)
   for i = #list, n + 1, -1 do list[i] = nil end
 end
 
+-- One bounded local report, only for manually requested quiet / compact
+-- captures. Keep values, not references to frames or profiling entries.
+local report = {}
+do
+  local MAX_EVENTS, MAX_SLOW = 128, 12
+
+  local function stamp()
+    return GetServerTime and GetServerTime() or time and time()
+  end
+
+  local function newWindow()
+    return {edges=0, frames=0, loads=0, unloads=0, paced=0, enables=0, disables=0,
+      creates=0, requested=0, returned=0, deferred=0}
+  end
+
+  function report.start()
+    if not hitch.quiet and not hitch.compact then return end
+    local r = {build=WeakAuras.versionString, threshold=hitch.threshold, started=stamp(),
+      mode=hitch.compact and "compact" or "quiet", total=0, slow=0, peak=0,
+      eventCount=0, events={}, slowest={}, entry=newWindow(), exit=newWindow(), mixed=newWindow()}
+    if UnitClass then
+      local _, class = UnitClass("player")
+      if not issecretvalue(class) and type(class) == "string" then r.class = class end
+    end
+    if Private.BeginHitchReaders then r.startReaders, hitch.readers = Private.BeginHitchReaders() end
+    hitch.report = r
+  end
+
+  -- An edge interval plus subsequent complete intervals starting within a
+  -- second of its end. The next edge replaces the window. No double billing.
+  local function window(r, edge, ms)
+    if edge then
+      hitch.window = r[edge]
+      hitch.window.edges = hitch.window.edges + 1
+      hitch.left = 1000
+    elseif hitch.window then
+      hitch.left = hitch.left - ms
+    end
+    local w = hitch.window
+    if not w then return end
+    local c = hitch.counts
+    w.frames = w.frames + 1
+    w.loads = w.loads + (c["display loaded"] or 0)
+    w.unloads = w.unloads + (c["display unloaded"] or 0)
+    w.paced = w.paced + (c["display load paced"] or 0)
+    w.enables = w.enables + (c["container enable"] or 0)
+    w.disables = w.disables + (c["container disable"] or 0)
+    w.creates = w.creates + (c["list created"] or 0)
+    w.requested = w.requested + (c["refresh requests"] or 0)
+    w.returned = w.returned + (c["refresh returns"] or 0)
+    w.deferred = w.deferred + (c["deferred refresh attempts"] or 0)
+    if hitch.left <= 0 then hitch.window = nil end
+  end
+
+  -- At most three system labels, without display names. Like the detailed
+  -- profiler these values can nest. They must not be added together.
+  -- System keys can also include display IDs, timer owners or custom event
+  -- names. Only carry fixed addon labels into SavedVariables.
+  local known = {
+    ["frame tick"]=true, ["dynamic conditions"]=true, ["trigger functions"]=true,
+    ["load"]=true, ["load: load displays"]=true, ["load: unload displays"]=true,
+    ["load: secretAura"]=true, ["load: conditions"]=true, ["display updates"]=true,
+    ["RegionRegionPrototype OnUpdate"]=true, ["GenericTrigger OnUpdate"]=true,
+    ["generictrigger cd tracking"]=true, ["generictrigger GCD_UPDATE"]=true,
+    ["aura (modern) - events"]=true, ["aura (modern) - group layout"]=true,
+    ["LibGetFrame: GetUnitFrame"]=true, ["LibGetFrame: scan frames"]=true,
+    ["ForeverAuras OnEvent PLAYER_REGEN_ENABLED"]=true,
+    ["ForeverAuras OnEvent PLAYER_REGEN_DISABLED"]=true,
+    ["BlizzardAuraDisplay OnEvent ADDON_RESTRICTION_STATE_CHANGED"]=true,
+    ["Secrets OnEvent ADDON_RESTRICTION_STATE_CHANGED"]=true,
+    ["Conditions OnEvent UNIT_POWER_FREQUENT"]=true, ["Conditions OnEvent SPELL_UPDATE_USABLE"]=true,
+    ["GenericTrigger OnEvent UNIT_POWER_FREQUENT"]=true, ["GenericTrigger OnEvent SPELL_UPDATE_COOLDOWN"]=true,
+    ["GenericTrigger OnEvent UNIT_SPELLCAST_SENT"]=true, ["GenericTrigger OnEvent UNIT_SPELLCAST_SUCCEEDED"]=true,
+  }
+  local function topSystems(out)
+    local a, b, c, x, y, z = nil, nil, nil, 0, 0, 0
+    for i=1,hitch.used do
+      local t = hitch.touched[i]
+      if not t.aura and known[t.name] then
+        local ms = t.entry.frame
+        if ms > x then a,b,c,x,y,z = t.name,a,b,ms,x,y
+        elseif ms > y then b,c,y,z = t.name,b,ms,y
+        elseif ms > z then c,z = t.name,ms end
+      end
+    end
+    out.first, out.second, out.third = a,b,c
+    out.firstMs, out.secondMs, out.thirdMs = x,y,z
+  end
+
+  -- These existing inner handler timings overlap trackedMs. A restriction
+  -- interval can include more than one notification, including activation.
+  local function legacyMs(label)
+    local entry = profileData.systems[label]
+    return entry and entry.frame or 0
+  end
+
+  local function store(out, r, snap, edge)
+    local e, c, readers = hitch.events, hitch.counts, hitch.readers
+    out.frame, out.ms, out.heapKB = r.total, snap.frameMs, snap.memDelta
+    out.trackedMs = profileData.systems.wa and profileData.systems.wa.frame or 0
+    out.edge, out.flags, out.faction = edge, e["flags:player"], e["faction:player"]
+    out.equip, out.restriction, out.loading = e.equip, e.restriction, e.loading
+    out.legacyVisits = c["Legacy restriction unit visits"]
+    out.legacyRestrictionMs = (e.restriction or out.legacyVisits) and legacyMs("bufftrigger2 - ADDON_RESTRICTION_STATE_CHANGED")
+    out.legacyRosterMs = e.roster and legacyMs("bufftrigger2 - GROUP_ROSTER_UPDATE")
+    out.requested, out.returned = c["refresh requests"], c["refresh returns"]
+    out.deferred, out.creates = c["deferred refresh attempts"], c["list created"]
+    out.enables, out.disables = c["container enable"], c["container disable"]
+    out.loads, out.unloads, out.paced = c["display loaded"], c["display unloaded"], c["display load paced"]
+    out.atFlags, out.playerAtFlags = hitch.atFlags, hitch.playerAtFlags
+    if readers then
+      out.enabled, out.player, out.target = readers.enabled, readers.byUnit.player or 0, readers.byUnit.target or 0
+      out.unknownUnit = readers.byUnit.unknown or 0
+    end
+  end
+
+  function report.sample(snap)
+    local r, e, ms = hitch.report, hitch.events, snap.frameMs
+    r.total = r.total + 1
+    if ms > r.peak then r.peak = ms end
+    local edge = e["+combat"] and (e["-combat"] and "mixed" or "entry") or e["-combat"] and "exit"
+    if edge or hitch.window then window(r, edge, ms) end
+    local visits = hitch.counts["Legacy restriction unit visits"]
+    if visits then
+      local t = r.legacyRestriction or {frames=0, visits=0, sum=0, peak=0}
+      r.legacyRestriction = t
+      local elapsed = legacyMs("bufftrigger2 - ADDON_RESTRICTION_STATE_CHANGED")
+      t.frames, t.visits, t.sum = t.frames + 1, t.visits + visits, t.sum + elapsed
+      if elapsed > t.peak then t.peak = elapsed end
+    end
+    if e["flags:player"] or edge or e.restriction or visits or hitch.counts["deferred refresh attempts"] then
+      local index = r.eventCount % MAX_EVENTS + 1
+      r.eventCount = r.eventCount + 1
+      local out = r.events[index] or {}
+      r.events[index] = out
+      store(out, r, snap, edge)
+      if hitch.atFlags then
+        r.minEnabled = math.min(r.minEnabled or hitch.atFlags, hitch.atFlags)
+        r.maxEnabled = math.max(r.maxEnabled or hitch.atFlags, hitch.atFlags)
+        if out.enabled ~= hitch.atFlags then r.changed = (r.changed or 0) + 1 end
+      end
+    end
+    if ms < r.threshold then return end
+    r.slow = r.slow + 1
+    local list = r.slowest
+    if #list == MAX_SLOW and ms <= list[MAX_SLOW].ms then return end
+    local i = math.min(#list + 1, MAX_SLOW)
+    local out = list[i] or {}
+    while i > 1 and ms > list[i-1].ms do
+      list[i] = list[i-1]
+      i = i - 1
+    end
+    list[i] = out
+    store(out, r, snap, edge)
+    topSystems(out)
+  end
+
+  function report.stop(cd)
+    local r = hitch.report
+    hitch.report, hitch.window, hitch.left, hitch.atFlags, hitch.playerAtFlags = nil, nil, nil, nil, nil
+    if not r then return end
+    if Private.EndHitchReaders then
+      r.stopReaders, r.readersAligned = Private.EndHitchReaders(hitch.readers)
+    end
+    hitch.readers = nil
+    r.stopped, r.signals, r.intervals, r.casts = stamp(), hitch.signals, hitch.edges, hitch.cast
+    table.sort(r.events, function(a,b) return a.frame < b.frame end)
+    if cd then
+      r.cooldown = {total=cd.total, worst=cd.worst, wall=cd.wall, withCast=cd.withCast, interrupted=cd.interrupted}
+    end
+    r.finder = {}
+    local finder = LGF.GetProfileData()
+    for _, id in ipairs({"scan started", "scan frames", "callbacks", "GetUnitFrame"}) do
+      local row = finder[id]
+      if row then r.finder[id] = {calls=row.calls, elapsed=row.elapsed, spike=row.spike} end
+    end
+    if type(ForeverAurasSaved) == "table" then ForeverAurasSaved.hitchSummary = r end
+    if Private.PrintHitchReaders then Private.PrintHitchReaders(r) end
+    local t = r.legacyRestriction
+    if t then
+      prettyPrint(("Legacy restriction handler | %d intervals with %d unit visits | %.2f ms total, %.2f ms peak")
+        :format(t.frames, t.visits, t.sum, t.peak))
+    end
+    if r.minEnabled then
+      prettyPrint(("Enabled at first flags event | %d to %d across %d intervals, total changed in %d by interval end")
+        :format(r.minEnabled, r.maxEnabled, r.signals[2].total + r.signals[4].total, r.changed or 0))
+      local recent = {}
+      for i=#r.events,1,-1 do
+        local item = r.events[i]
+        if item.atFlags then
+          table.insert(recent, 1, item.atFlags == item.enabled and tostring(item.enabled) or item.atFlags .. ">" .. item.enabled)
+          if #recent == 16 then break end
+        end
+      end
+      if #recent > 0 then prettyPrint("Recent flags, enabled lists at event > end | " .. table.concat(recent, ", ")) end
+    end
+  end
+end
+
 -- Count all complete capture intervals, including fast ones and those past
 -- the quiet log cap. Events sharing an interval count once, not once per unit.
 local function StartSignalCounts()
   local signals = {}
   for i = 1, 4 do signals[i] = {total = 0, slow = 0, growth = 0} end
   hitch.signals = signals
+  hitch.edges = {{n = 0, sum = 0, peak = 0}, {n = 0, sum = 0, peak = 0}, {n = 0, sum = 0, peak = 0}}
   hitch.cast = {total = 0, ms = 0, peak = 0}
   Private.hitchTicks = {normal = 0, text = 0, flush = 0}
 end
 
+-- Each event type has its own denominator. A combat edge and a player flags
+-- change can share one interval. Exclude equipment only from this comparison.
+local function SampleEdge(row, ms)
+  row.n = row.n + 1
+  row.sum = row.sum + ms
+  if ms > row.peak then row.peak = ms end
+end
+
 local function SampleSignals(snap)
+  if hitch.report then report.sample(snap) end
   local events = hitch.events
   local index = (events["flags:player"] and 2 or 1) + (events["faction:player"] and 2 or 0)
   local row = hitch.signals[index]
   row.total = row.total + 1
   if snap.frameMs >= hitch.threshold then row.slow = row.slow + 1 end
   if snap.memDelta >= 1024 then row.growth = row.growth + 1 end
+  if not events.equip then
+    if events["+combat"] then SampleEdge(hitch.edges[1], snap.frameMs) end
+    if events["-combat"] then SampleEdge(hitch.edges[2], snap.frameMs) end
+    if events["flags:player"] then SampleEdge(hitch.edges[3], snap.frameMs) end
+  end
   -- Sample before cooldownTiming.Sample resets the current row. A successful
   -- cast need not be a shot and other cooldown work may share this interval.
   local cd = Private.cooldownHitchTiming
@@ -596,6 +842,17 @@ local function PrintSignalCounts()
     parts[i] = ("%s %d/%d/%d"):format(label, r.slow, r.total, r.growth)
   end
   prettyPrint(("Player events | slow (>= %.1fms) / all / net heap up >= 1 MiB | "):format(hitch.threshold) .. table.concat(parts, " | "))
+  wipe(parts)
+  for i, label in ipairs({"entry", "exit", "player flags"}) do
+    local r = hitch.edges[i]
+    if r.n > 0 then
+      parts[#parts + 1] = ("%s %d/%.2f/%.2f"):format(label, r.n, r.sum / r.n, r.peak)
+    end
+  end
+  if #parts > 0 then
+    prettyPrint("All wall intervals without equipment (count/mean ms/peak ms, may overlap) | " .. table.concat(parts, " | "))
+  end
+  hitch.edges = nil
   local cast = hitch.cast
   if cast.total > 0 then
     prettyPrint(("Cooldown work in %d complete player cast-success intervals | mean %.2fms, peak %.2fms")
@@ -809,7 +1066,17 @@ hitchFrame:SetScript("OnUpdate", function()
   local now = debugprofilestop()
   local mem = collectgarbage("count")
   local sweepMs
-  if hitch.stamp then
+  -- Compact mode reuses one record. The summaries need only these two
+  -- readings. Skip detailed snapshots, addon sweeps and following samples.
+  if hitch.stamp and hitch.compact then
+    local snap = hitch.compact
+    snap.frameMs, snap.memDelta = now - hitch.stamp, mem - hitch.lastMem
+    snap.total = snap.total + 1
+    if snap.frameMs >= hitch.threshold then snap.slow = snap.slow + 1 end
+    if snap.frameMs > snap.peak then snap.peak = snap.frameMs end
+    SampleSignals(snap)
+    cooldownTiming.Sample(snap)
+  elseif hitch.stamp then
     local frameMs = now - hitch.stamp
     local snap
     snap, sweepMs = SnapshotInterval(frameMs, mem - hitch.lastMem)
@@ -847,6 +1114,7 @@ hitchFrame:SetScript("OnUpdate", function()
   else
     cooldownTiming.Sample(nil)
   end
+  if hitch.atFlags then hitch.atFlags, hitch.playerAtFlags = nil, nil end
   hitch.lastMem = mem
   hitch.stamp = now
   hitch.firstStart, hitch.lastStop = nil, nil
@@ -889,7 +1157,10 @@ hitchFrame:SetScript("OnEvent", function(_, event, unit)
     if unit ~= "player" and unit ~= "target" then return end
     label = label .. ":" .. unit
   end
-  if event == "UNIT_FLAGS" and unit == "player" and not hitch.events[label] and Private.TracePlateCounts then
+  if event == "UNIT_FLAGS" and unit == "player" and hitch.readers and not hitch.events[label] then
+    hitch.atFlags, hitch.playerAtFlags = hitch.readers.enabled, hitch.readers.byUnit.player or 0
+  end
+  if event == "UNIT_FLAGS" and unit == "player" and not hitch.compact and not hitch.events[label] and Private.TracePlateCounts then
     hitch.plateUnits, hitch.plateBindings = Private.TracePlateCounts()
   end
   hitch.events[label] = (hitch.events[label] or 0) + 1
@@ -973,7 +1244,7 @@ local function PrintUnitFrameSearches()
   end
 end
 
-local function FinishHitchCapture()
+local function FinishHitchCapture(cooldownCapture)
   local counts = Private.hitchSpecializationCounts
   Private.hitchSpecializationCounts = nil
   hitch.active = false
@@ -983,9 +1254,18 @@ local function FinishHitchCapture()
   Private.hitchTicks = nil
   wipe(hitch.touched)
   hitch.used = 0
-  RunHitchStopHooks()
-  PrintKeptHitches()
-  PrintFollowingSamples()
+  local compact = hitch.compact
+  hitch.compact = nil
+  if compact then
+    prettyPrint(("Compact capture | %d of %d complete intervals >= %.1fms | peak %.2fms")
+      :format(compact.slow, compact.total, hitch.threshold, compact.peak))
+  else
+    -- The only stop hook prints the detailed shapeshift event log.
+    RunHitchStopHooks()
+    PrintKeptHitches()
+    PrintFollowingSamples()
+  end
+  report.stop(cooldownCapture)
   PrintSignalCounts()
   if Private.PrintHitchCloneCounts then Private.PrintHitchCloneCounts() end
   hitch.previous = nil
@@ -993,11 +1273,11 @@ local function FinishHitchCapture()
     :format(counts.player, counts.other, counts.unknown))
 end
 
-function WeakAuras.ToggleHitchCapture(threshold, quiet)
+function WeakAuras.ToggleHitchCapture(threshold, quiet, compact)
   if Private.exitTraceActive then prettyPrint("Stop the active combat trace first."); return end
   if hitch.active then
     local cooldownCapture = cooldownTiming.Stop()
-    FinishHitchCapture()
+    FinishHitchCapture(cooldownCapture)
     hitch.quiet = nil
     -- ForeverAuras (1.4.6-dev.7, measurement only): the unit-frame finder over the WHOLE capture,
     -- slow frames or not (its scan is spread over many frames, a little in each). (dev.8, Astra's
@@ -1038,10 +1318,12 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet)
   hitch.threshold = tonumber(threshold) or 30
   WeakAuras.StartProfile()
   if currentProfileState ~= "profiling" then return end
+  hitch.compact = compact == true and {total = 0, slow = 0, peak = 0} or nil
   hitch.active = true; hitchActive = true
   Private.hitchSpecializationCounts = {player = 0, other = 0, unknown = 0}
   cooldownTiming.Start()
   StartSignalCounts()
+  report.start()
   hitch.used = 0
   if LGF.SetHiddenSearchCapture then LGF.SetHiddenSearchCapture(true) end
   -- ForeverAuras (1.4.0-dev.11): capture-scoped diagnostics elsewhere reset on a new generation
@@ -1066,8 +1348,13 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet)
     end
   end
   hitchFrame:Show()
-  prettyPrint(("Hitch capture started (ForeverAuras %s)%s: frames slower than %dms are %s. Type /fa phitch again to stop."):format(tostring(WeakAuras.versionString),
-    hitch.quiet and ", quiet" or "", hitch.threshold, hitch.quiet and "kept and printed when the capture stops" or "reported"))
+  if hitch.compact then
+    prettyPrint(("Compact hitch capture started (ForeverAuras %s, >= %.1fms). Type /fa phitch to stop and print a summary.")
+      :format(tostring(WeakAuras.versionString), hitch.threshold))
+  else
+    prettyPrint(("Hitch capture started (ForeverAuras %s)%s: frames slower than %dms are %s. Type /fa phitch again to stop."):format(tostring(WeakAuras.versionString),
+      hitch.quiet and ", quiet" or "", hitch.threshold, hitch.quiet and "kept and printed when the capture stops" or "reported"))
+  end
   -- How much native aura content the Modern displays currently hold.
   if Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.CountContainers then
     local displays, containers, shown = Private.BlizzardAuraDisplay.CountContainers()
@@ -1120,7 +1407,7 @@ function WeakAuras.StopProfile()
   local cooldownCapture
   if hitch.active then
     cooldownCapture = cooldownTiming.Stop()
-    FinishHitchCapture()
+    FinishHitchCapture(cooldownCapture)
     PrintUnitFrameSearches()
     hitch.quiet = nil
   end

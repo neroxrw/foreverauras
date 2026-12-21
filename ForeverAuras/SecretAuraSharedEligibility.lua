@@ -168,6 +168,14 @@ local function simpleAppearance(data, grid, reference, frame)
   return true
 end
 
+function Display.SharedRowSpellSelection(trigger)
+  local exact = numberIDs(Display.UsesSpellIDs(trigger), trigger.auraspellids)
+  -- The authored selection must be numeric. Its expanded ranks can change
+  -- after a name scan; the shared renderer listens for its completion.
+  local ranks = numberIDs(Display.UsesRankSpellIDs(trigger), trigger.auraRankSpellIDs)
+  return exact and ranks and exact + ranks > 0
+end
+
 local function plainMember(data, reference, pet)
   if type(data) ~= "table" or data.regionType ~= "icon"
     or effects(data) or type(data.triggers) ~= "table" then return false end
@@ -180,7 +188,8 @@ local function plainMember(data, reference, pet)
   local entry = data.triggers[1]
   if type(entry) ~= "table" or type(entry.trigger) ~= "table" then return false end
   local trigger = Display.GetSavedTrigger(data)
-  if trigger ~= entry.trigger or trigger.type ~= "secretAura" or trigger.unit ~= (pet and "pet" or "player") or trigger.debuffType ~= "HELPFUL"
+  if trigger ~= entry.trigger or trigger.type ~= "secretAura" or trigger.unit ~= (pet and "pet" or "player")
+    or (trigger.debuffType ~= "HELPFUL" and (pet or trigger.debuffType ~= "HARMFUL"))
     or Display.ShowOn(trigger) ~= "showOnActive" or Display.IsSingle(trigger, data) or Display.UsesSpellList(trigger)
     or trigger.secretUseTotal or trigger.secretUseStacks or trigger.secretGained or trigger.secretTracking
     or trigger.ignoreDead or trigger.ignoreSelf or trigger.ignoreDisconnected or trigger.ignoreInvisible
@@ -191,12 +200,10 @@ local function plainMember(data, reference, pet)
     or (trigger.nativeFilters and type(trigger.nativeFilters) ~= "table")
     or (trigger.includeDispelTypes and type(trigger.includeDispelTypes) ~= "table")
     or (trigger.excludeDispelTypes and type(trigger.excludeDispelTypes) ~= "table")
-    or Display.HasAdditionalFilters(trigger) or not simpleAppearance(data, nil, reference) then return false end
-  local exact = numberIDs(Display.UsesSpellIDs(trigger), trigger.auraspellids)
-  -- The authored selection must be numeric. Its expanded ranks can change
-  -- after a name scan; the shared renderer listens for its completion.
-  local ranks = numberIDs(Display.UsesRankSpellIDs(trigger), trigger.auraRankSpellIDs)
-  return exact and ranks and exact + ranks > 0
+    or Display.HasAdditionalFilters(trigger, not pet) or not simpleAppearance(data, nil, reference) then return false end
+  return Display.SharedRowSpellSelection(trigger),
+    trigger.debuffType == "HARMFUL" or trigger.isFromPlayerOrPlayerPet ~= nil
+      or trigger.nativeFilters and trigger.nativeFilters.PLAYER ~= nil
 end
 
 local function screenAncestors(group, load, anchorAncestors, rowID, inheritedGroup)
@@ -255,7 +262,7 @@ function Display.SharedRowPlan(group)
   if not count or count < 2 then return end
   -- A final pet list can follow a continuous block of player lists.
   -- Both tokens keep their own native readers and their original order.
-  local petTail
+  local petTail, filtered
   local members, indices, width, height, anchorAncestors = {}, {}
   for i, id in ipairs(group.controlledChildren) do
     if type(id) ~= "string" or indices[id] then return end
@@ -265,7 +272,9 @@ function Display.SharedRowPlan(group)
       local last = Display.GetSavedTrigger(child)
       if type(last) == "table" and last.unit == "pet" then petTail = i end
     end
-    if not plainMember(child, left and (members[1] or child), petTail) then return end
+    local supported, sourceFilter = plainMember(child, left and (members[1] or child), petTail)
+    if not supported then return end
+    filtered = filtered or sourceFilter
     if legacy and (child.flowOne or child.selfPoint ~= "CENTER" or child.anchorPoint ~= "CENTER") then return end
     -- The scan decides each child's membership. An inactive slot is
     -- disabled in Blizzard's reader. Its load rules need not match its
@@ -282,6 +291,19 @@ function Display.SharedRowPlan(group)
     if not finite(w) or not finite(h) or (width and (w ~= width or h ~= height)) then return end
     width, height = w, h
     members[i], indices[id] = child, i
+  end
+  if filtered then
+    -- Toggling a single native group can refresh all its neighbours.
+    -- Expand sharing only for one unit with matching state transitions.
+    -- Existing plain rows keep their independent load and pet behaviour.
+    if petTail then return end
+    local first = members[1].load or emptyLoad
+    for i = 2, count do
+      local other = members[i].load or emptyLoad
+      for key in pairs(stateLoads) do
+        if first[key] ~= other[key] then return end
+      end
+    end
   end
   return {group=group, legacy=legacy, petTail=petTail, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
 end
@@ -528,10 +550,15 @@ do
       or (t.nativeFilters and type(t.nativeFilters) ~= "table")
       or (t.includeDispelTypes and type(t.includeDispelTypes) ~= "table")
       or (t.excludeDispelTypes and type(t.excludeDispelTypes) ~= "table")
-      or Display.ShowOn(t) ~= "showOnActive" or not Display.UsesRankSpellIDs(t)
-      or Display.UsesSpellIDs(t) or Display.HasAdditionalFilters(t) or Display.UsesApproximate(t) then return false end
-    local n = staticIDs(t.auraRankSpellIDs)
-    if not n or n < 1 or n > 5 or Display.GetSavedTrigger(d) ~= t then return false end
+      or Display.ShowOn(t) ~= "showOnActive" or Display.UsesSpellList(t)
+      or Display.HasAdditionalFilters(t) or Display.UsesApproximate(t) then return false end
+    -- Both paths supply the same per-selector candidate map. Leave rank
+    -- expansion to the trigger and keep exact IDs exact.
+    local exact, ranks = Display.UsesSpellIDs(t), Display.UsesRankSpellIDs(t)
+    local ids = numberIDs(exact, t.auraspellids)
+    local names = numberIDs(ranks, t.auraRankSpellIDs)
+    if not ids or not names or (exact and ids == 0) or (ranks and names == 0)
+      or ids + names < 1 or ids + names > 5 or Display.GetSavedTrigger(d) ~= t then return false end
     if not tail then return Display.GroupMatchMode(d,t) == "clones" end
     -- A saved aggregate with per-member text already fails stock validation.
     -- Never drop a ninth selector which could display anything.
@@ -543,12 +570,16 @@ do
     if not plain(group) or group.regionType ~= "group" or not group.blizzardFlow
       or group.blizzardFlowOrigin ~= "group" or group.blizzardFlowGrowth ~= "LEFT"
       or not finite(group.blizzardFlowSpacing) or group.blizzardFlowSpacing < 0
-      or not group.blizzardFlowUseLimit or group.blizzardFlowLimit ~= 8
+      or not group.blizzardFlowUseLimit or not finite(group.blizzardFlowLimit)
+      or group.blizzardFlowLimit < 1 or group.blizzardFlowLimit > 8
+      or group.blizzardFlowLimit ~= math.floor(group.blizzardFlowLimit)
       or group.blizzardFlowFrames ~= nil or Display.FlowGrid(group) or Display.FlowSortMode(group) ~= "none"
       or group.border then return nil, "row layout" end
     local children = group.controlledChildren
     local count = denseLength(children)
-    if count ~= 8 and count ~= 9 then return nil, "row size" end
+    -- Selector count is independent of the number of icons the clip can show.
+    -- The calibrated raid layout reserves eight lanes of five-player blocks.
+    if not count or count < 2 or count > 9 then return nil, "row size" end
     -- The clip and shared origin use one cell size. Include unloaded members
     -- so a late selector cannot change the step of an already visible row.
     local width, height
@@ -574,6 +605,24 @@ end
 -- A frame row can follow one ordinary unit binding only when every child
 -- selects the same roster. Preserve per-spell native matches and order.
 do
+  -- The lead supplies the entire row's roster. Only ordinary Smart Group
+  -- class selections have the late-class retry path. Check every member,
+  -- including unloaded ones, before installing any shared filters.
+  local function sameFrameClasses(first, trigger)
+    if not trigger.useUnitClass then return not first.useUnitClass end
+    if first.useUnitClass ~= true or trigger.useUnitClass ~= true or trigger.unit ~= "group" then return false end
+    local selected, other = first.unitClass, trigger.unitClass
+    if type(selected) ~= "table" or type(other) ~= "table"
+      or getmetatable(selected) or getmetatable(other) then return false end
+    local any = false
+    for class, enabled in pairs(selected) do
+      if type(class) ~= "string" or type(enabled) ~= "boolean" or other[class] ~= enabled then return false end
+      if enabled then any = true end
+    end
+    for class in pairs(other) do if selected[class] == nil then return false end end
+    return any
+  end
+
   -- Only the roster, layout and native filtering rules have to agree.
   -- Each spell has its own enable switch, including the original owner.
   function Display.FrameReaderPlan(group)
@@ -603,12 +652,22 @@ do
         or (t.debuffType ~= "HELPFUL" and t.debuffType ~= "HARMFUL")
         or (first and (unit ~= t.unit or kind ~= t.debuffType))
         or (t.auraTracking and t.auraTracking ~= "native") or Display.UsesSpellList(t)
-        or t.useGroup_count or t.useUnitNames or t.useUnitRoles or t.useUnitClass or t.useHostility
+        or t.useGroup_count or t.useUnitNames or t.useUnitRoles or t.useHostility
+        or not sameFrameClasses(first and first.triggers[1].trigger or t, t)
         or t.unitExists or t.ignoreDead or t.ignoreDisconnected or t.ignoreInvisible or t.ignoreSelf
         or Display.IncludesPets(t) or t.secretUseTotal or t.secretUseRem or t.secretUseStacks
         or t.secretGained or t.secretTracking or Display.UsesApproximate(t) or Display.HasAdditionalFilters(t)
         or Display.ShowOn(t) ~= "showOnActive" or Display.IsSingle(t,d) or Display.GroupMatchMode(d,t)
         or Display.UsesGate(d) or Display.Validate(d) then return end
+      if t.useUnitClass then
+        -- Joining a late member installs its buttons on every reserve host
+        -- immediately. Only start a class row with all members loaded and
+        -- before the first reader has finished a reserve of spare hosts.
+        if not r or Private.loaded[id] ~= true then return end
+        local native = r.blizzardAuraDisplay
+        local instances = native and native.instances
+        if instances and #instances > 1 and not native.instanceQueue and not instances[#instances].boundUnit then return end
+      end
       local ids = numberIDs(Display.UsesSpellIDs(t),t.auraspellids)
       local ranks = numberIDs(Display.UsesRankSpellIDs(t),t.auraRankSpellIDs)
       if not ids or not ranks or ids+ranks < 1 then return end

@@ -14,13 +14,16 @@ local QueueLate, AdvanceLate
 local fallbackOrder = 0
 local suspended, events, editorOpen, suspendReason = false, nil, false, nil
 local recovery = {jobs={}}
+-- Restrictions cover the whole UI. Keep the existing resize queue asleep
+-- until the recovery listener can schedule one paced pass for all rows.
+local resize = {pending={}}
 local combatLogin
 local wakeRows = setmetatable({}, {__mode = "k"})
 local constructing = 0
 local targetRows, targetEvents = {}, false
 local petRows, petEvents = {}, false
 local scaleEvents, buildEvents, recoveryEvents = false, false, false
-local Stop, Commit, UpdateEvents, QueueFlow, SyncFlow
+local Stop, Commit, UpdateEvents, QueueFlow, SyncFlow, QueueResize, FlushResize
 local nameWatchers, pendingRankUpdates = {}, {}
 local updateScheduled = false
 local worldEvents, watchWorld = false, false
@@ -71,6 +74,12 @@ end
 -- Store the first terminal decision in the existing weak-key exclusion map.
 -- Only saved display names and our own messages can reach the chat query.
 local knownErrors = {
+  ["row scale unavailable"]=true, ["row UI scale unavailable"]=true,
+  ["group anchor unavailable"]=true, ["selected row anchor is still pending"]=true,
+  ["row clip unavailable"]=true, ["row host changed"]=true, ["row owner changed"]=true,
+  ["row is busy"]=true, ["row button unavailable"]=true, ["row measurement unavailable"]=true,
+  ["row requires different views"]=true, ["mixed row geometry"]=true,
+  ["centred overflow would shift a pixel"]=true, ["small legacy cell"]=true,
   ["rank update listener unavailable"]=true, ["rank filter owner changed"]=true,
   ["target refresh refused"]=true, ["grid layout is suspended"]=true,
   ["grid control point is not ready"]=true, ["grid control point owner changed"]=true,
@@ -152,6 +161,15 @@ local function SameIDs(a, b)
   return true
 end
 
+local function SetFlowFilters(owner, filters)
+  local row, key = owner.row, owner.key
+  if not owner.pet and not row.mixedOnly then row.container:SetAuraGroupCandidateFilters(key, filters) end
+  if owner.main then
+    if owner.main ~= row.container then owner.main:SetAuraGroupCandidateFilters(key, filters) end
+    owner.measure:SetAuraGroupCandidateFilters(key, filters)
+  end
+end
+
 local function RefreshRankFilter(owner)
   local row = owner.row
   local entry = Private.regions[owner.data.id]
@@ -164,11 +182,7 @@ local function RefreshRankFilter(owner)
       row.container:SetAuraGroupCandidateFilters(owner.groupKey, filters)
       row.container:SetAuraSlotCandidateFilters(owner.fallbackKey, filters)
     elseif not row.slots then
-      if not owner.pet and not row.mixedOnly then row.container:SetAuraGroupCandidateFilters(owner.groupKey, filters) end
-      if owner.main then
-        if owner.main ~= row.container then owner.main:SetAuraGroupCandidateFilters(owner.groupKey, filters) end
-        owner.measure:SetAuraGroupCandidateFilters(owner.groupKey, filters)
-      end
+      SetFlowFilters(owner, filters)
     else row.container:SetAuraSlotCandidateFilters(owner.groupKey, filters) end
     owner.rankIDs = filters.includeSpellIDs
   end
@@ -299,6 +313,12 @@ local function FinishRetirement(row)
       for _, owner in pairs(restore) do
         local live = not owner.released and IsLive(owner)
         if owner.taken then
+          -- A row recovered after a restricted login still owns its dormant
+          -- ordinary pool. Those filters predate any shared selector edits.
+          local native = owner.region.blizzardAuraDisplay
+          if owner.standbyStale and native and native.parkedTargetInstances then
+            native.editorApplyOwed = true
+          end
           local restored = Display.RestoreTargetOrdinary(owner.region, owner.data, live)
           if live and not restored then Display.SharedRowRestore(owner.region, owner.data) end
         elseif not row.promotion and live then
@@ -326,6 +346,10 @@ local function FinishRetirement(row)
     if row.container or not pcall(Display.RetireFrame, row.joint) then return end
     row.joint = nil
   end
+  if row.pivot then
+    if row.container or not pcall(Display.RetireFrame, row.pivot) then return end
+    row.pivot = nil
+  end
   if hidden and not row.container and row.viewport and pcall(Display.RetireFrame, row.viewport) then row.viewport = nil end
   if not row.container and not row.viewport then retiring[row] = nil end
 end
@@ -336,12 +360,18 @@ Stop = function(row, skip, reason, member, err)
   if owner and owner.row == row then owner.released = true end
   if row.dead then return end
   row.dead = true
+  if row.resizeDue then resize.finish(row) end
   if row.recovering then recovery.cancel(row.recovering) end
   if row.late then ClearLate(row.late); row.late = nil end
   CancelRepair(row)
   targetRows[row], petRows[row] = nil, nil
   for region, owner in pairs(row.members) do
     ForgetPendingNames(owner)
+    if owner.sizes then
+      owner.sizes.width = nil
+      for i = #owner.sizes, 1, -1 do owner.sizes[i] = nil end
+      owner.sizes = nil
+    end
     if region.faSharedTargetOwner == owner then region.faSharedTargetOwner = nil end
   end
   if not row.complete then constructing = constructing - 1 end
@@ -404,6 +434,7 @@ local function TargetChanged(row)
 end
 
 local function ResumeAfterRestrictions()
+  if resize.waiting then resize.resume() end
   if recovery.waiting then recovery.run() end
   Display.FrameReaderRetry()
   for row in pairs(retiring) do FinishRetirement(row) end
@@ -441,7 +472,21 @@ local function OnEvent(_, event, unit)
     worldReadyAt = nil
   elseif event == "UI_SCALE_CHANGED" or event == "DISPLAY_SIZE_CHANGED" then
     Display.FrameReaderReset(event)
-    for _, row in pairs(rows) do Stop(row, nil, event) end
+    for _, row in pairs(rows) do
+      if row.slots then
+        Stop(row, nil, event)
+      elseif row.parked or editorOpen then
+        Stop(row, nil, "shared reader stopped after resize / options open")
+      elseif not row.complete then
+        -- There is no published host yet. The next build step checks
+        -- size before adding a member or handing over the old readers.
+        row.resizeSetup = true
+      else
+        -- A width drag can invalidate the anchor even when the reported
+        -- pixel scale is unchanged. Do not sample the layout in this event.
+        QueueResize(row)
+      end
+    end
   elseif Restricted() then
     for _, row in pairs(rows) do
       if row.late then afterCombat[row.late] = true
@@ -456,7 +501,7 @@ end
 UpdateEvents = function()
   local needScale = next(rows) ~= nil or Display.FrameReaderActive()
   local needBuild = constructing > 0
-  local needRecovery = recovery.waiting or Display.FrameReaderOwed() or next(retiring) ~= nil or next(pendingRankUpdates) ~= nil or firstRepair ~= nil or next(afterCombat) ~= nil
+  local needRecovery = resize.waiting or recovery.waiting or Display.FrameReaderOwed() or next(retiring) ~= nil or next(pendingRankUpdates) ~= nil or firstRepair ~= nil or next(afterCombat) ~= nil
   local needTarget = next(targetRows) ~= nil
   local needPet = next(petRows) ~= nil
   local needWorld = watchWorld or needTarget or needRecovery or needPet
@@ -520,11 +565,18 @@ local function ExtraReader(row, data, unit, measure)
   reader:SetFlowLayoutGrowthDirection(measure and AnchorUtil.FlowDirection.Left or AnchorUtil.FlowDirection.Right, AnchorUtil.FlowDirection.Down)
 end
 
-local function Configure(row, region, data)
+local function CheckedScale(region)
+  local value = region:GetEffectiveScale()
+  assert(not issecretvalue(value) and type(value) == "number" and value > 0, "row UI scale unavailable")
+  return value
+end
+
+local function SizeFlow(row, region, data)
   local w, h, spacing, limit, px, height = Geometry(row.group, region, data)
   row.growth = Display.FlowGrowthKey(row.group)
   row.centred = row.growth == "CENTER_HORIZONTAL"
   row.corner = row.growth == "LEFT" and "TOPRIGHT" or "TOPLEFT"
+  local mixedOnly
   if row.centred then
     -- The stock capped row switches to a fixed rounded left edge once it
     -- overflows. A wrapped native line has the same width both at and above
@@ -535,17 +587,34 @@ local function Configure(row, region, data)
     -- the native line as a whole and keep tiny legacy cells ordinary.
     if row.plan.legacy and stepPx <= limit + 1 then
       assert(row.plan.petTail, "small legacy cell")
-      row.mixedOnly = true
+      mixedOnly = true
     end
     local width = Display.Dimensions(data)
     local capLengthPx = (limit - 1) * stepPx + width * px
     local nativeLeft = math.floor(0.25 + math.floor(gapPx / 2) - limit * stepPx / 2 + 0.5)
     if nativeLeft ~= -math.floor(capLengthPx / 2 + 0.501) then
       assert(row.plan.petTail, "centred overflow would shift a pixel")
-      row.mixedOnly = true
+      mixedOnly = true
     end
   end
+  assert(not row.container or row.mixedOnly == mixedOnly, "row requires different views")
+  row.mixedOnly = mixedOnly
+  row.uiScale = CheckedScale(region)
+  row.authoredWidth, row.authoredGap = Display.Dimensions(data), row.group.blizzardFlowSpacing
   row.width, row.height, row.spacing, row.limit, row.px, row.authoredHeight = w, h, spacing, limit, px, height
+  local span = w + (limit - 1) * (w + spacing)
+  row.wrapSize = span + (w + spacing) / 2
+  if row.plan.petTail then
+    -- An authored icon can differ from a whole-pixel button at fractional
+    -- scales. Reuse its pool whenever the two art boxes agree. Never
+    -- resize, restyle or read a live aura button when a member changes.
+    local authored = Display.Dimensions(data)
+    row.sameArt = not (row.extra and row.extra[4]) and not row.mixedOnly and math.abs(authored - w) < 0.0001 and math.abs(height - h) < 0.0001
+  end
+end
+
+local function Configure(row, region, data)
+  SizeFlow(row, region, data)
   local parent = Private.regions[row.group.id]
   local viewport = CreateFrame("Frame", nil, parent and parent.region or UIParent, "DisableUntrustedLayoutScriptsTemplate")
   row.viewport = viewport
@@ -553,6 +622,13 @@ local function Configure(row, region, data)
   viewport:EnableMouse(false)
   if viewport.SetRoundLayoutToNearestPixel then viewport:SetRoundLayoutToNearestPixel(false) end
   viewport:SetClipsChildren(true)
+  -- This public point follows the authored anchor. Moving it after a drag
+  -- never requires clearing a reader or a joint bound to a measured list.
+  local pivot = CreateFrame("Frame", nil, viewport, "DisableUntrustedLayoutScriptsTemplate")
+  row.pivot = pivot
+  pivot:EnableMouse(false)
+  pivot:SetSize(1, 1)
+  if pivot.SetRoundLayoutToNearestPixel then pivot:SetRoundLayoutToNearestPixel(false) end
   local container, accepted = Display.CreateAuraContainer(viewport, data, true, "shared row")
   row.container = container
   assert(accepted, "native layout template refused")
@@ -566,20 +642,25 @@ local function Configure(row, region, data)
   local horizontal = row.growth == "LEFT" and AnchorUtil.FlowDirection.Left or AnchorUtil.FlowDirection.Right
   container:SetFlowLayoutGrowthDirection(horizontal, AnchorUtil.FlowDirection.Down)
   container:SetFlowLayoutPadding(0, 0, 0, 0)
-  local span = w + (limit - 1) * (w + spacing)
-  row.wrapSize = span + (w + spacing) / 2
   container:SetFlowLayoutMaximumLineSize(row.wrapSize)
-  if row.plan.petTail then
-    -- An authored icon can differ from a whole-pixel button at fractional
-    -- scales. Reuse its pool whenever the two art boxes agree. Never
-    -- resize, restyle or read a live aura button when a member changes.
-    local authored = Display.Dimensions(data)
-    row.sameArt = not row.mixedOnly and math.abs(authored - w) < 0.0001 and math.abs(height - h) < 0.0001
-  end
 end
 
-local function CheckGeometry(row, region, data)
+local function CheckGeometry(row, region, data, rejoining)
   local w, h, spacing, limit, px, authoredHeight = Geometry(row.group, region, data)
+  if rejoining and row.complete and px ~= row.px
+      and (row.resizeDue or row.resizeOnWake) and Restricted() then
+    -- Only an already prepared, previously inactive member can use the
+    -- row's old cells. Authored sizes and the current scale must agree
+    -- with its existing siblings. Never admit a new cell this way.
+    -- A prewarmed combat-only row may never have had a visible origin.
+    local reference = row.positioned and row.positioned.region or next(row.members)
+    if reference == region then reference = next(row.members, region) or next(row.members) end
+    assert(px == Display.CarrierPixelScale(reference) and CheckedScale(region) == CheckedScale(reference)
+      and limit == row.limit and authoredHeight == row.authoredHeight and Display.Dimensions(data) == row.authoredWidth
+      and row.group.blizzardFlowSpacing == row.authoredGap and Display.FlowGrowthKey(row.group) == row.growth,
+      "mixed row geometry")
+    return
+  end
   assert(w == row.width and h == row.height and spacing == row.spacing and limit == row.limit
     and px == row.px and authoredHeight == row.authoredHeight, "mixed row geometry")
 end
@@ -587,7 +668,7 @@ end
 local function BuildButton(context, button)
   local container = context.container or context.row.container
   button:SetPoint(context.row.corner, container, context.row.corner, 0, 0)
-  local native = Display.BuildNativeButton(container, button, false)
+  local native = Display.BuildNativeButton(container, button, false, nil, nil, nil, true)
   -- Legacy leftward lists round the placement interval but give the
   -- artwork its authored size for cropping, borders and text.
   if context.row.growth ~= "LEFT" and not context.container then native.previewRowOwner = context.region end
@@ -595,7 +676,14 @@ local function BuildButton(context, button)
   context.style(native, context.data, context.region)
 end
 
-local function InstallView(row, owner, mixed)
+local function MemberLayout(row, index, mixed)
+  local lineGap = Display.SharedRowWrapSpacing
+  return {layoutIndex = index, elementWidth = mixed and row.width + row.spacing + 1 or row.width,
+    elementHeight = row.height, elementSpacing = mixed and -1 or row.spacing,
+    groupSpacing = 0, lineSpacing = lineGap, groupLineSpacing = lineGap}
+end
+
+local function InstallView(row, owner, mixed, split)
   local region, data, index, style = owner.region, owner.data, owner.index, row.style
   local trigger = Display.GetTrigger(data)
   local method, direction = Display.SortOrder(data, trigger)
@@ -610,30 +698,33 @@ local function InstallView(row, owner, mixed)
   end
   local cap = Display.MaxAuras(data)
   assert(cap >= 1 and cap <= 10, "display exceeds the preallocated batch")
-  local lineGap = Display.SharedRowWrapSpacing
-  local groupKey = "member"..index
+  local groupKey = owner.key
   local filters = Display.RawCandidateFilters(data)
-  local layout = {layoutIndex = index, elementWidth = row.width, elementHeight = row.height,
-    elementSpacing = row.spacing, groupSpacing = 0, lineSpacing = lineGap, groupLineSpacing = lineGap}
-  if mixed then
+  local layout = MemberLayout(row, index, mixed)
+  if split then
+    -- A previously exact cell now rounds differently. The paired view
+    -- keeps authored artwork. Its measurement group already exists.
+    owner.main = row.extra[4]
+  elseif mixed then
     local pet = owner.pet
     owner.main = pet and row.extra[2] or row.extra[4] or row.container
     owner.measure = pet and row.extra[3] or row.extra[1]
     -- Ordinary compact lists keep one UI unit at the end even when empty.
-    layout.elementWidth, layout.elementSpacing = row.width + row.spacing + 1, -1
     local half, height = row.half + 1, row.authoredHeight
-    local initialized = 0
+    local sizes = {width=half}
+    owner.sizes = sizes
     owner.measure:AddAuraGroup(groupKey, Display.FilterString(trigger), {
       candidateFilters = filters, maxFrameCount = cap,
       layout = {layoutIndex = index, elementWidth = half, elementHeight = row.authoredHeight, elementSpacing = -1},
       initializeFrame = function(button)
-        button:SetSize(half, height)
+        if not sizes.width then return end
+        button:SetSize(sizes.width, height)
         button:SetAlpha(0)
         button:EnableMouse(false)
-        initialized = initialized + 1
+        sizes[#sizes+1] = button
       end,
     })
-    assert(initialized >= cap, "incomplete measurement group")
+    assert(#sizes >= cap, "incomplete measurement group")
     if Private.loaded[data.id] ~= true then
       owner.measure:SetAuraGroupEnabled(groupKey, false)
       owner.pairOff = true
@@ -659,7 +750,7 @@ local function InstallView(row, owner, mixed)
     end,
   })
   assert(not context.failed and #context.buttons >= cap, "incomplete native group")
-  if Private.loaded[data.id] ~= true then
+  if (split and owner.pairOff) or (not split and Private.loaded[data.id] ~= true) then
     container:SetAuraGroupEnabled(groupKey, false)
     if not mixed then owner.soloOff = true end
   end
@@ -818,9 +909,10 @@ local function InstallSlot(row, owner, index)
   local filters = Display.RawCandidateFilters(data)
   if row.plan.target then return InstallTargetCell(row, owner, index, trigger, filters) end
   local built
+  local method, direction = Display.SortOrder(data, trigger)
   owner.cellKey = key
   row.container:AddAuraSlot(key, Display.FilterString(trigger), {
-    candidateFilters=filters, sortMethod=Display.SortOrder(data, trigger),
+    candidateFilters=filters, sortMethod=method, sortDirection=direction,
     initializeFrame=function(button)
       if built ~= nil or row.dead then return end
       built = pcall(Display.SharedGridButton, button, row, owner)
@@ -919,7 +1011,7 @@ local function PositionPair(row, origin, point, x, y, width)
   pet:SetPoint("TOPLEFT", player, "TOPRIGHT", -1, 0)
 end
 
-local function PositionFlow(row, group, first, parent)
+local function FlowAnchor(row, group, first, parent)
   -- RechainFlow snaps the first icon's starting point in the old layout.
   local layout = group
   if row.plan.legacy then
@@ -943,8 +1035,22 @@ local function PositionFlow(row, group, first, parent)
     assert(target and not issecretvalue(relative) and relative == target,
       "selected row anchor is still pending")
   end
-  if row.viewport:GetParent() ~= parent.region then row.viewport:SetParent(parent.region) end
+  return layout, origin, point, x, y
+end
+
+local function PositionWindow(row, first, layout, origin, point, x, y)
+  assert(not Display.Busy(row.viewport) and not Display.Busy(row.pivot), "row is busy")
   assert(Display.SharedRowClip(row.viewport, layout, first.region, first.data), "row clip unavailable")
+  row.pivot:ClearAllPoints()
+  row.pivot:SetPoint("TOPLEFT", origin, point, x, y)
+  row.anchor, row.anchorPoint, row.anchorX, row.anchorY = origin, point, x, y
+end
+
+local function PositionFlow(row, group, first, parent)
+  local layout, anchor, anchorPoint, ax, ay = FlowAnchor(row, group, first, parent)
+  if row.viewport:GetParent() ~= parent.region then row.viewport:SetParent(parent.region) end
+  PositionWindow(row, first, layout, anchor, anchorPoint, ax, ay)
+  local origin, point, x, y = row.pivot, "TOPLEFT", 0, 0
   row.container:ClearAllPoints()
   if row.extra then
     for _, reader in ipairs(row.extra) do reader:ClearAllPoints() end
@@ -1121,6 +1227,7 @@ local function PrepareMember(row, region, data, index)
     return owner
   end
   assert(not owners[region] and (row.recovering or not HasOrdinary(region)) and not waiting[region], "member already bound")
+  if row.resizeSetup then resize.prepare(row) end
   if row.container then CheckGeometry(row, region, data) else Configure(row, region, data) end
   owner = {row=row, region=region, data=data, index=index, key="member"..index, pet=index==row.plan.petTail}
   row.indices[index], row.members[region] = owner, owner
@@ -1183,6 +1290,7 @@ end
 
 SyncFlow = function(row, resume)
   if row.dead or row.parked and not resume then return end
+  if row.resizeSetup then resize.prepare(row) end
   local group, plan = row.group, row.plan
   assert(WeakAuras.GetData(group.id) == group and #group.controlledChildren == #plan.members, "group replaced")
   if resume or row.loadEdited then
@@ -1190,6 +1298,22 @@ SyncFlow = function(row, resume)
     assert(current and current.legacy == plan.legacy and current.petTail == plan.petTail
       and current.anchorID == plan.anchorID and current.externalFrameName == plan.externalFrameName
       and Display.FlowGrowthKey(group) == row.growth, "row settings changed")
+    if row.checkParents then
+      local index, parentID = 0, group.parent
+      while parentID do
+        index = index + 1
+        assert(row.ancestors[index] == parentID, "row moved")
+        parentID = assert(WeakAuras.GetData(parentID), "row parent missing").parent
+      end
+      assert(index == row.parentCount, "row parent changed")
+      if plan.anchorAncestors then
+        assert(current.anchorAncestors and #current.anchorAncestors == #plan.anchorAncestors, "anchor parent changed")
+        for i, id in ipairs(plan.anchorAncestors) do
+          assert(current.anchorAncestors[i] == id, "anchor parent changed")
+        end
+      end
+      row.checkParents = nil
+    end
     row.loadEdited = nil
   end
   local parent = Private.regions[group.id]
@@ -1212,7 +1336,9 @@ SyncFlow = function(row, resume)
       local wanted = Private.loaded[data.id] == true and not owner.released and ExplicitlyShown(region) == true
       if wanted and pendingRankUpdates[owner] and (resume or not owner.live) then wanted = false end
       if wanted then
-        if not owner.live or resume then CheckGeometry(row, region, data) end
+        if not owner.live or resume then
+          CheckGeometry(row, region, data, not resume and owner.live == false)
+        end
         first = first or owner
         mixed = mixed or owner.pet
         count = count + 1
@@ -1242,7 +1368,13 @@ SyncFlow = function(row, resume)
     end
     row.mixed = mixed
     local changed = not row.showing
-    if resume or row.positioned ~= first or row.positionedPair ~= (row.extra ~= nil) then
+    local place = resume or row.positioned ~= first or row.positionedPair ~= (row.extra ~= nil)
+    if row.resizeOnWake then
+      if Restricted() then QueueResize(row)
+      elseif not place then PositionWindow(row, first, FlowAnchor(row, group, first, parent)) end
+    end
+    row.resizeOnWake = nil
+    if place then
       PositionFlow(row, group, first, parent)
     elseif row.sameArt and row.placedMixed ~= mixed then
       -- Both origins were prepared without combat restrictions. Never
@@ -1268,6 +1400,10 @@ SyncFlow = function(row, resume)
   if not row.complete then
     constructing = constructing - 1
     row.complete = true
+    if row.resizeSetup then
+      row.resizeSetup = nil
+      QueueResize(row)
+    end
     row.host = parent.region
     hosts[row.host] = row
     if row.timeout then row.timeout:Cancel(); row.timeout = nil end
@@ -1277,9 +1413,223 @@ SyncFlow = function(row, resume)
   UpdateEvents()
 end
 
+-- Width and scale notifications share one short settle window. A member
+-- change can still request an immediate size update via FlushFlow below.
+do
+  local pending, scheduled = resize.pending, false
+  local function ResizeFlow(row, first)
+    local container = row.container
+    assert(not Display.Busy(container) and not Display.Busy(row.viewport), "row is busy")
+    local wasShared = row.sameArt
+    -- Mute using the old view. A scale change can move the mixed
+    -- player artwork from the solo container to a distinct container.
+    CancelRepair(row)
+    if row.showing then
+      row.viewport:Hide()
+      SetView(row, row.mixed, false)
+      row.showing = nil
+    end
+    SizeFlow(row, first.region, first.data)
+    for region, owner in pairs(row.members) do CheckGeometry(row, region, owner.data) end
+    if row.extra then
+      row.half = Display.FlowHalf(first.region, row.width + row.spacing)
+      assert(row.half > 0, "small mixed cell")
+      -- At fractional scales a player+pet row can need a second player
+      -- art pool. Allocate it once, then keep reusing it at every scale.
+      if wasShared and not row.sameArt then ExtraReader(row, first.data, "player", false) end
+    end
+    for _, context in ipairs(row.callbacks) do
+      for _, native in ipairs(context.buttons) do
+        assert(not Display.Busy(native.button), "row button unavailable")
+        context.style(native, context.data, context.region)
+      end
+    end
+    if row.mixed and row.sameArt then container:SetFlowLayoutMaximumLineSize(nil)
+    else container:SetFlowLayoutMaximumLineSize(row.wrapSize) end
+    for _, owner in pairs(row.members) do
+      if not owner.pet and not row.mixedOnly then
+        local solo = MemberLayout(row, owner.index, false)
+        owner.soloLayout = row.sameArt and solo or nil
+        owner.pairLayout = row.sameArt and row.extra and MemberLayout(row, owner.index, true) or nil
+        owner.pairPosition = row.sameArt and row.mixed or nil
+        container:SetAuraGroupLayout(owner.key, owner.pairPosition and owner.pairLayout or solo)
+      end
+      if row.extra then
+        local sizes = owner.sizes
+        sizes.width = row.half + 1
+        for _, button in ipairs(sizes) do
+          assert(not Display.Busy(button), "row measurement unavailable")
+          button:SetSize(sizes.width, row.authoredHeight)
+        end
+        owner.measure:SetAuraGroupLayout(owner.key, {layoutIndex=owner.index, elementWidth=sizes.width,
+          elementHeight=row.authoredHeight, elementSpacing=-1})
+        if not owner.pet and wasShared and not row.sameArt then
+          InstallView(row, owner, true, true)
+        elseif owner.main ~= container then
+          owner.main:SetAuraGroupLayout(owner.key, MemberLayout(row, owner.index, true))
+        end
+      end
+    end
+    -- Incomplete rows are still hidden. Their caller owns publication
+    -- and, for a combat login, the handover from the ordinary readers.
+    if row.complete then SyncFlow(row, true) end
+  end
+
+  function resize.prepare(row)
+    if not row.container then return end
+    local region, first = next(row.members)
+    if not first then return end
+    local px = assert(Display.CarrierPixelScale(region), "row scale unavailable")
+    if px == row.px and CheckedScale(region) == row.uiScale then return end
+    assert(not row.complete and not row.showing and not Restricted(), "row is busy")
+    assert(rows[row.id] == row and WeakAuras.GetData(row.id) == row.group, "row host changed")
+    for frame, owner in pairs(row.members) do
+      local entry = Private.regions[owner.data.id]
+      assert(entry and entry.region == frame and WeakAuras.GetData(owner.data.id) == owner.data
+        and (owners[frame] == owner or row.recovering and not owners[frame]), "row owner changed")
+    end
+    ResizeFlow(row, first)
+  end
+
+  local function remeasure(row, urgent)
+    row.resizeStep = "owner"
+    local group, first = row.group, row.first
+    if not first then
+      -- Dormant rows need no layout until a prepared icon actually wakes.
+      row.resizeOnWake = true
+      for _, owner in ipairs(row.plan.members) do
+        local entry = Private.regions[owner.id]
+        local member = entry and entry.region and row.members[entry.region]
+        if member and Private.loaded[owner.id] == true and not member.released
+            and ExplicitlyShown(entry.region) == true then first = member; break end
+      end
+      if not first then return false end
+    end
+    local parent = Private.regions[group.id]
+    assert(WeakAuras.GetData(group.id) == group and parent and parent.region == row.host
+      and hosts[row.host] == row and Display.FlowGrowthKey(group) == row.growth, "row host changed")
+    for region, owner in pairs(row.members) do
+      assert(owners[region] == owner and WeakAuras.GetData(owner.data.id) == owner.data, "row owner changed")
+    end
+    row.resizeStep = "scale"
+    local px = assert(Display.CarrierPixelScale(first.region), "row scale unavailable")
+    local changed = px ~= row.px or CheckedScale(first.region) ~= row.uiScale
+    -- If only the width is changing, let a normal membership update through
+    -- immediately. The queued check will use the final first member.
+    if urgent and not changed then return false end
+    row.resizeStep = "anchor"
+    local layout, origin, point, x, y = FlowAnchor(row, group, first, parent)
+    if changed then
+      row.resizeStep = "changing cell sizes"
+      ResizeFlow(row, first)
+      return true
+    end
+    row.resizeStep = "geometry"
+    for member, owner in pairs(row.members) do CheckGeometry(row, member, owner.data) end
+    assert(row.viewport:GetParent() == parent.region and row.positioned == first
+      and row.positionedPair == (row.extra ~= nil) and row.placedMixed == row.mixed, "row host changed")
+    if row.anchor ~= origin or row.anchorPoint ~= point or row.anchorX ~= x or row.anchorY ~= y then
+      row.resizeStep = "moving window"
+      PositionWindow(row, first, layout, origin, point, x, y)
+    end
+    return true
+  end
+
+  local function finish(row)
+    pending[row], row.resizeDue, row.resizeTries, row.resizeStep = nil, nil, nil, nil
+    if not next(pending) then resize.waiting = nil end
+  end
+  resize.finish = finish
+
+  local function stopResize(row, step, err)
+    local detail = PublicError(err)
+    finish(row)
+    Stop(row, nil, "shared reader stopped after resize / " .. step .. (detail and " / " .. detail or ""))
+  end
+
+  local function applyNext()
+    scheduled = false
+    if not next(pending) then return end
+    if Restricted() then
+      -- Keep the current filters live. No layout writes or timer loop
+      -- during combat, even if another resize event arrives.
+      resize.waiting = true
+      UpdateEvents()
+      return
+    end
+    local now, row, due = GetTime()
+    -- A retry on one row must not hold up another that is already ready.
+    for candidate in pairs(pending) do
+      local time = candidate.resizeDue or now
+      if not due or time < due then row, due = candidate, time end
+      if due <= now then break end
+    end
+    if not row then return end
+    local delay = due - now
+    if row.dead or row.parked or editorOpen then
+      finish(row)
+      delay = 0
+    elseif delay <= 0 and Display.FrameBudgetLeft() > 0 then
+      local started = debugprofilestop()
+      local ok, err
+      if not row.showing or not row.first then
+        row.resizeOnWake, ok = true, true
+      else
+        ok, err = pcall(remeasure, row)
+      end
+      local step = row.resizeStep
+      if ok then
+        finish(row)
+      elseif (row.resizeTries or 0) < 2 and (step == "anchor" or step == "scale" or step == "geometry") then
+        -- Only retry read-only preflight. A partial commit must retire.
+        row.resizeTries = (row.resizeTries or 0) + 1
+        row.resizeDue, row.resizeStep = GetTime() + 0.1, nil
+      else
+        stopResize(row, step, err)
+      end
+      Display.FrameBudgetSpend(debugprofilestop() - started)
+    end
+    if next(pending) and not scheduled then
+      scheduled = true
+      C_Timer.After(math.max(0, delay), applyNext)
+    end
+  end
+
+  function resize.resume()
+    resize.waiting = nil
+    if not scheduled and next(pending) then
+      scheduled = true
+      C_Timer.After(0.15, applyNext)
+    end
+  end
+
+  QueueResize = function(row)
+    pending[row], row.resizeDue, row.resizeTries = true, GetTime() + 0.15, 0
+    if not resize.waiting then resize.resume() end
+  end
+
+  FlushResize = function(row)
+    local ok, resized = pcall(remeasure, row, true)
+    if not ok then
+      -- A member may leave while the window has no scale. Allow the
+      -- normal membership pass to hide it and let the timer remeasure.
+      if row.resizeDue and row.resizeStep == "scale" then row.resizeStep = nil; return false end
+      stopResize(row, row.resizeStep, resized)
+      return true
+    end
+    if resized then finish(row) else row.resizeStep = nil end
+    return resized
+  end
+end
+
 local function FlushFlow(row)
   row.commitQueued = nil
   if row.dead or row.parked then return end
+  -- A prepared member may wake before the scale timer. Reflow first
+  -- so its geometry check sees the current scale. Never defer membership.
+  if (row.resizeDue or row.resizeOnWake) and not Restricted() then
+    if FlushResize(row) then return end
+  end
   local ok, err = pcall(SyncFlow, row)
   if not ok then Stop(row, nil, "row membership update refused", nil, err) end
 end
@@ -1295,6 +1645,12 @@ QueueFlow = function(row)
 end
 
 local function JoinFlow(row, region, data, index, style)
+  -- A slow initial build may already have published a subset. A newly
+  -- arriving filter must use the same cell size as its existing siblings.
+  if row.resizeDue and not row.indices[index] and not Restricted() then
+    FlushResize(row)
+    assert(not row.dead, "row is busy")
+  end
   row.style = style
   local owner = PrepareMember(row, region, data, index)
   -- Add measurement groups with the existing paced member jobs. Starting
@@ -1529,7 +1885,7 @@ do
   end
 
   local function Build(m,instance,button)
-    local native = Display.BuildNativeButton(instance.container,button,false,nil,true)
+    local native = Display.BuildNativeButton(instance.container,button,false,nil,true,nil,true)
     native.region, native.instance = m.region, instance
     m.style(native,m.data,m.region)
   end
@@ -1820,6 +2176,7 @@ local function StartRow(group, plan)
     local config = WeakAuras.GetData(ancestor)
     ancestor = config and config.parent
   end
+  row.parentCount = #row.ancestors
   for _, id in ipairs(plan.anchorAncestors or {}) do
     local dependents = byAncestor[id] or {}
     if not dependents[row] then
@@ -1916,6 +2273,7 @@ do
       "pending layout changed")
     local parent = Private.regions[group.id]
     if not parent or not parent.region then return end
+    if row.resizeSetup then resize.prepare(row) end
     for region, owner in pairs(row.members) do
       if pendingRankUpdates[owner] then return end
       assert(not owners[region] and not waiting[region], "pending ownership changed")
@@ -2463,7 +2821,88 @@ function Display.SharedRowRelease(region)
   return true
 end
 
-function Display.SharedRowBeforeEdit(data, loadOnly)
+-- The editor has hidden and disabled the reader. Only stable flow rows can
+-- retain their existing groups while an import resolves final placement.
+function Display.CanRetainSharedRow(group)
+  local row = group and rows[group.id]
+  return editorOpen and row and row.group == group and row.parked and row.complete
+    and not row.dead and not row.slots and not row.recovering and not Restricted()
+end
+
+-- An update can yield before phase one. Capture only parked row identities,
+-- so a combat close cannot turn an unchanged row into a detach/rebuild.
+-- A resumed update must still own the same row, even after a combat close.
+function Display.ParkedRowsForUpdate()
+  local groups
+  for _, row in pairs(rows) do
+    if Display.CanRetainSharedRow(row.group) then
+      groups = groups or {}
+      groups[row.group] = row
+    end
+  end
+  return groups
+end
+
+-- Imports can replace an icon just to update pack metadata. Avoid asking
+-- the client to re-read every buff when neither selector list changed.
+local function SameSelectors(a, b)
+  if a == b then return true end
+  if type(a) ~= "table" or type(b) ~= "table" then return false end
+  for k, v in pairs(a) do if b[k] ~= v then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+
+-- A combat close can resume the original reader between update phases.
+-- Keep its already prepared views for a verified selector-only replacement.
+-- A recreated row, an ordinary edit or a different layout takes the normal path.
+local function RetainFilter(row, data, edit, parked)
+  local live = not editorOpen
+  if live then
+    if not parked or parked[row.group] ~= row or row.parked or not row.complete
+      or row.slots or row.dead or row.recovering or WeakAuras.GetData(row.id) ~= row.group then return end
+  elseif not Display.CanRetainSharedRow(row.group) then return end
+  if row.id == data.id then
+    -- An import changed just the parent update metadata.
+    if edit ~= data or row.group.uid ~= data.uid or WeakAuras.GetData(row.id) ~= row.group then return end
+    row.group, row.plan.group = data, data
+    return true
+  end
+  local index = row.plan.indices[data.id]
+  local old = index and row.plan.members[index]
+  if not old or old.uid ~= data.uid or data.parent ~= row.id or WeakAuras.GetData(data.id) ~= old
+    or edit ~= Display.GetSavedTrigger(data) or not Display.SharedRowSpellSelection(edit) then return end
+  local owner = row.indices[index]
+  if owner then
+    local entry = Private.regions[data.id]
+    if owner.data ~= old or not entry or entry.region ~= owner.region or owners[owner.region] ~= owner
+        or HasOrdinary(owner.region) then return end
+    -- Only a single prepared host can accept the change atomically while live.
+    if live and (old == data or row.extra or row.mixedOnly or owner.pet or owner.main
+        or not row.container or Display.Busy(row.container)) then return end
+    -- Manual edits mutate the original settings, so always publish those.
+    local prior = old ~= data and Display.GetSavedTrigger(old)
+    if not prior or not SameSelectors(prior.auraspellids, edit.auraspellids)
+        or not SameSelectors(prior.auraRankSpellIDs, edit.auraRankSpellIDs) then
+      local filters = Display.RawCandidateFilters(data)
+      if not filters.includeSpellIDs or not next(filters.includeSpellIDs) then return end
+      if owner.taken then owner.standbyStale = true end
+      SetFlowFilters(owner, filters)
+      ForgetPendingNames(owner)
+      if owner.watching then WatchPendingNames(owner, owner.key, filters.includeSpellIDs) end
+    end
+    owner.data = data
+    if old ~= data then
+      for _, context in ipairs(row.callbacks) do
+        if context.data == old then context.data = data end
+      end
+    end
+  end
+  row.plan.members[index] = data
+  return true
+end
+
+function Display.SharedRowBeforeEdit(data, loadOnly, saving, editedFilter, parked)
   if not data then return end
   local job = recovery.jobs[data.id] or data.parent and recovery.jobs[data.parent]
   if job then
@@ -2505,13 +2944,35 @@ function Display.SharedRowBeforeEdit(data, loadOnly)
   -- The region still identifies the row that rendered the old parent.
   local entry = Private.regions[data.id]
   local owner = entry and owners[entry.region]
+  if saving and editedFilter and (editorOpen or parked) then
+    local candidate = rows[data.id] or (data.parent and rows[data.parent])
+    if candidate and (not owner or owner.row == candidate) then
+      local ok, retained = pcall(RetainFilter, candidate, data, editedFilter, parked)
+      if not ok then
+        Stop(candidate, nil, "shared filter update refused", data.id, retained)
+        return
+      end
+      if retained then return end
+    end
+  end
   if owner then Stop(owner.row, nil, "member edited", data.id) end
   local row = rows[data.id] or (data.parent and rows[data.parent])
   if row then Stop(row, nil, "group or member edited", data.id) end
   -- Pixel-rounded dimensions also depend on the effective scale inherited
   -- from ordinary enclosing groups. Only retire their own descendants.
   local children = byAncestor[data.id]
-  if children then for child in pairs(children) do Stop(child, nil, "ancestor edited", data.id) end end
+  if children then
+    for child in pairs(children) do
+      -- An ordinary parent can temporarily lose its links in phase one.
+      -- Recheck the entire chain, effective geometry and anchor on resume.
+      if saving and data.regionType == "group" and not data.blizzardFlow
+          and Display.CanRetainSharedRow(child.group) and child.plan.anchorID ~= data.id then
+        child.checkParents = true
+      else
+        Stop(child, nil, "ancestor edited", data.id)
+      end
+    end
+  end
 end
 
 -- A load-only edit preserves native owner identity. SyncFlow checks the
@@ -2519,6 +2980,7 @@ end
 -- Do not allocate a replacement pool on close. Stop remains the fallback
 -- for a real edit, a missing member, changed geometry or a client refusal.
 local function Park(row)
+  if row.resizeDue then resize.finish(row) end
   CancelRepair(row)
   row.parked = true
   row.showing = nil
@@ -2656,6 +3118,26 @@ function WeakAuras.GetSharedRowStatus(id)
   local row = rows[id]
   if row and row.group == group then
     if row.parked then return 0, "shared reader parked for options" end
+    if row.complete and not row.slots then
+      -- Compare the last published membership with this load scan only
+      -- when asked. A loaded child may still be in the paced build queue.
+      local loaded, queued = 0, 0
+      for _, data in ipairs(row.plan.members) do
+        if Private.loaded[data.id] == true then
+          loaded = loaded + 1
+          local entry = Private.regions[data.id]
+          if entry and entry.region and Display.IsBuildPending(entry.region) then queued = queued + 1 end
+        end
+      end
+      if loaded ~= row.count then
+        local status = row.count > 0 and "shared reader active" or "shared row waiting for active members"
+        return row.count, status .. " (" .. loaded .. " loaded, " .. queued .. " builds queued)"
+      end
+      if row.resizeDue then
+        if resize.waiting then return row.count, "shared row waiting for restrictions to end before resize" end
+        return row.count, "shared row waiting for resize"
+      end
+    end
     if row.complete and row.count == 0 then return 0, "shared row waiting for active members" end
     if row.complete then return row.count, "shared reader active" end
     return 0, "building shared reader (" .. row.count .. "/" .. #row.plan.members .. " members)"

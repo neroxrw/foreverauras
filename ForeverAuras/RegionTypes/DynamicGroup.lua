@@ -131,6 +131,9 @@ local function releaseControlPoint(self, controlPoint)
     if self.parent.anchorPerUnit == "UNITFRAME" then
       Private.dyngroup_unitframe_monitor[regionData] = nil
     end
+    if regionData.region.faFrameGroup == regionData then
+      regionData.region.faFrameGroup = nil
+    end
     controlPoint.regionData = nil
     regionData.controlPoint = nil
   end
@@ -401,6 +404,39 @@ local function staggerCoefficient(alignment, stagger)
   end
 end
 
+-- One live Modern icon owns a set of unit-frame containers. Give those
+-- hosts a separate layout pass, never a fake unit or a particular raid
+-- frame. Stock growers sort and space the hosts just once. The client
+-- decides independently which of those slots draw on each real frame.
+local unitFrameHosts = {}
+
+local function placeUnitFrameHost(rd, data, x, y)
+  local display = Private.BlizzardAuraDisplay
+  local point = data.selfPoint
+  -- For a centred row, keep each half's inner edge in its own slot.
+  -- A list can draw multiple matches. Let it extend away from the centre
+  -- without reading live sizes, assignments or how many matches it has.
+  if point == "CENTER" and display.MaxAuras(rd.data) > 1 and not display.UsesGate(rd.data) then
+    if data.grow == "HORIZONTAL" and x ~= 0 then
+      point = x < 0 and "RIGHT" or "LEFT"
+      x = x + (x < 0 and 0.5 or -0.5) * rd.dimensions.width
+    elseif data.grow == "VERTICAL" and y ~= 0 then
+      point = y < 0 and "TOP" or "BOTTOM"
+      y = y + (y < 0 and 0.5 or -0.5) * rd.dimensions.height
+    end
+  end
+  local slot = rd.frameSlot
+  x, y = x + data.xOffset, y + data.yOffset
+  if slot and slot.x == x and slot.y == y and slot.point == point and slot.relative == data.anchorPoint then return end
+  -- One immutable position shared by the icon's instances. A protected
+  -- instance can catch up on its normal placement retry.
+  rd.frameSlot = {point = point, relative = data.anchorPoint, x = x, y = y}
+  local child = rd.region
+  if child.blizzardAuraDisplay and child.blizzardAuraDisplay.active and display.FrameGroupVisible(child) then
+    display.MoveFrameGroupSlot(child, slot, rd.frameSlot)
+  end
+end
+
 local anchorers = {
   ["NAMEPLATE"] = function(data)
     return function(frames, activeRegions)
@@ -428,15 +464,20 @@ local anchorers = {
     return function(frames, activeRegions)
       for _, regionData in ipairs(activeRegions) do
         local unit = regionData.region.state and regionData.region.state.unit
-        if unit then
-          local frame = WeakAuras.GetUnitFrame(unit) or WeakAuras.HiddenFrames
-          if frame then
-            frames[frame] = frames[frame] or {}
-            tinsert(frames[frame], regionData)
-          end
+        local frame
+        if regionData.region.faFrameGroup == regionData
+          and Private.BlizzardAuraDisplay.Enabled(regionData.data)
+          and not (WeakAuras.IsOptionsOpen() and not InCombatLockdown()) then
+          frame = unitFrameHosts
+        elseif unit then
+          frame = WeakAuras.GetUnitFrame(unit) or WeakAuras.HiddenFrames
+        end
+        if frame then
+          frames[frame] = frames[frame] or {}
+          tinsert(frames[frame], regionData)
         end
       end
-    end, {unit = true }
+    end, {unit = true, triggernum = true}
   end,
   ["CUSTOM"] = function(data)
     local anchorStr = data.customAnchorPerUnit or ""
@@ -1184,6 +1225,13 @@ local function modify(parent, region, data)
       regionData.dimensions = childData
     end
 
+    -- A slot belongs to this control point's lifetime, including the
+    -- unplaced state before the first grow or beyond a group's limit.
+    if region.anchorPerUnit == "UNITFRAME" and Private.BlizzardAuraDisplay
+      and Private.BlizzardAuraDisplay.FrameSlotPoint(childData, data)
+      and Private.BlizzardAuraDisplay.HasTrigger(childData) then
+      childRegion.faFrameGroup = regionData
+    end
     controlPoint.regionData = regionData
     Private.HitchCount("child SetParent")
     if Private.HitchCounting and Private.HitchCounting() then Private.HitchCount("child SetParent: " .. tostring(childID)) end   -- (1.3.6-dev.17, diagnostic: the child reparented)
@@ -1311,6 +1359,9 @@ local function modify(parent, region, data)
     -- Called in the child's Collapse() method
     local regionData = getRegionData(childID, cloneID)
     if regionData and not regionData.region.toShow then
+      if regionData.region.faFrameGroup == regionData then
+        regionData.frameSlot, regionData.shown = nil, false
+      end
       self.updatedChildren[regionData] = false
     end
     clearCache(self.sortStates, childID, cloneID)
@@ -1406,7 +1457,8 @@ local function modify(parent, region, data)
 
       local controlPoint = regionData.controlPoint
       controlPoint:ClearAnchorPoint()
-      if frame == "" then
+      local host = frame == unitFrameHosts
+      if host or frame == "" then
         controlPoint:SetAnchorPoint(
           data.selfPoint,
           self,
@@ -1421,10 +1473,15 @@ local function modify(parent, region, data)
           x + data.xOffset, y + data.yOffset
         )
       end
-      controlPoint:SetShown(show and frame ~= WeakAuras.HiddenFrames)
+      if host then
+        placeUnitFrameHost(regionData, data, x, y)
+      else
+        if regionData.frameSlot then regionData.frameSlot = nil end
+        controlPoint:SetShown(show and frame ~= WeakAuras.HiddenFrames)
+      end
       controlPoint:SetWidth(regionData.dimensions.width)
       controlPoint:SetHeight(regionData.dimensions.height)
-      if (data.anchorFrameParent or data.anchorFrameParent == nil)
+      if not host and (data.anchorFrameParent or data.anchorFrameParent == nil)
       and (
         data.useAnchorPerUnit
         or (
@@ -1467,7 +1524,8 @@ local function modify(parent, region, data)
       Private.ApplyFrameLevel(childRegion)
 
       if self.anchorPerUnit == "UNITFRAME" then
-        Private.dyngroup_unitframe_monitor[regionData] = frame
+        Private.dyngroup_unitframe_monitor[regionData] = not host and frame or nil
+        if host then controlPoint:SetShown(show) end
       end
       if animate then
         Private.CancelAnimation(regionData.controlPoint, true)
@@ -1558,8 +1616,6 @@ local function modify(parent, region, data)
     Private.HitchCount("layout: dynamic group positioned")
     if Private.HitchCounting() then Private.HitchCount("layout: dynamic group positioned: " .. tostring(data.id)) end
 
-    local handledRegionData = {}
-
     local newPositions = {}
     local format
     if self.growFunc == flatGrow and self.DoPositionChildrenPerFrame == stockPositionPerFrame then
@@ -1568,6 +1624,9 @@ local function modify(parent, region, data)
     else
       self.growFunc(newPositions, self.sortedChildren)
     end
+    -- Only the built-in straight row has one private map of numeric offsets.
+    -- The renderer reads each offset into pos before marking that key handled.
+    local handledRegionData = format and newPositions[""] or {}
     if #newPositions > 0 then
       for index = 1, #newPositions do
         if type(newPositions[index]) == "table" then
@@ -1593,6 +1652,10 @@ local function modify(parent, region, data)
 
     for index, child in ipairs(self.sortedChildren) do
       if not handledRegionData[child] then
+        if child.region.faFrameGroup == child then
+          child.frameSlot, child.shown = nil, false
+          Private.dyngroup_unitframe_monitor[child] = nil
+        end
         child.controlPoint:SetShown(false)
       end
     end

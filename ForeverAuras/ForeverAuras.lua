@@ -99,7 +99,14 @@ do
       return StopTimedCallback(func(...))
     end
   end
+  -- This callback is shared by all clone deadlines. Its wrapper still checks
+  -- the current profiling flags when the timer fires.
+  local timedAutoHide
   function WeakAurasTimers:ScheduleTimer(func, delay, ...)
+    if func and func == Private.RunAutoHideTimer then
+      timedAutoHide = timedAutoHide or TimedCallback(func)
+      return scheduleTimer(self, timedAutoHide, delay, ...)
+    end
     return scheduleTimer(self, TimedCallback(func), delay, ...)
   end
   function WeakAurasTimers:ScheduleRepeatingTimer(func, delay, ...)
@@ -237,6 +244,7 @@ function Private.PrintHelp()
   print("/wa unloadall - Unload every aura until the next /reload (nothing is saved)")
   print("/wa unloadgroup <text> - Unload every group or aura whose name contains text until the next /reload (nothing is saved)")
   print(L["/wa memscan - Print where ForeverAuras' Lua memory sits (saved displays by field, aura environments, live displays, caches)"])
+  print("/wa phitch compact [ms] - Toggle summary-only hitch capture (default 30 ms)")
   print("/wa phitch [ms] - Toggle hitch capture: report every frame slower than ms (default 30) with the systems and auras that ran in it")
   print(L["/wa phitch login [ms] [seconds] - Run the hitch capture through the next reload and login, then print the load time and profile"])
   print(L["/wa repair - Repair tool"])
@@ -286,6 +294,8 @@ function SlashCmdList.WeakAuras(input)
     -- "/fa phitch quiet [ms]" keeps the slow frames and prints them when the capture stops.
     if args[1] == "login" then
       WeakAuras.ArmLoginHitchCapture(args[2], args[3])
+    elseif args[1] == "compact" then
+      WeakAuras.ToggleHitchCapture(args[2], false, true)
     elseif args[1] == "quiet" then
       WeakAuras.ToggleHitchCapture(args[2], true)
     else
@@ -2956,9 +2966,7 @@ local function UnloadAll()
   for _, aura in pairs(timers) do
     for _, trigger in pairs(aura) do
       for _, record in pairs(trigger) do
-        if (record.handle) then
-          timer:CancelTimer(record.handle);
-        end
+        Private.ReleaseAutoHideRecord(record)
       end
     end
   end
@@ -3309,9 +3317,7 @@ function Private.UnloadDisplays(toUnload, ...)
     if (timers[id]) then
       for _, trigger in pairs(timers[id]) do
         for _, record in pairs(trigger) do
-          if (record.handle) then
-            timer:CancelTimer(record.handle);
-          end
+          Private.ReleaseAutoHideRecord(record)
         end
       end
       timers[id] = nil;
@@ -3446,6 +3452,7 @@ function WeakAuras.Delete(data)
 
   Private.DeleteAuraEnvironment(id)
   triggerState[id] = nil;
+  fallbacksStates[id] = nil
 
   if (Private.personalRessourceDisplayFrame) then
     Private.personalRessourceDisplayFrame:delete(id);
@@ -3529,6 +3536,7 @@ function WeakAuras.Rename(data, newid)
 
   triggerState[newid] = triggerState[oldid];
   triggerState[oldid] = nil;
+  fallbacksStates[oldid] = nil
 
   Private.RenameAuraEnvironment(oldid, newid)
 
@@ -4534,9 +4542,10 @@ function pAdd(data, simpleChange)
       else
         if (Private.regions[id] and Private.regions[id].region) then
           Private.regions[id].region:Collapse()
-        else
-          Private.CollapseAllClones(id)
         end
+        -- A display can own both its main region and active copies. Finish
+        -- both before replacing the trigger states and their environment.
+        if clones[id] and next(clones[id]) then Private.CollapseAllClones(id) end
       end
 
       -- If the aura has a onHide animation we need to cancel it to ensure it's truly hidden now
@@ -4604,9 +4613,7 @@ function pAdd(data, simpleChange)
       if (timers[id]) then
         for _, trigger in pairs(timers[id]) do
           for _, record in pairs(trigger) do
-            if (record.handle) then
-              timer:CancelTimer(record.handle);
-            end
+            Private.ReleaseAutoHideRecord(record)
           end
         end
         timers[id] = nil;
@@ -4649,9 +4656,11 @@ end
 
 Private.pAddForDeferred = pAdd   -- ForeverAuras 1.2.4: PrepareDeferredDisplays runs the ordinary add
 
-function Private.Add(data, simpleChange)
+function Private.Add(data, simpleChange, editedFilter, parked)
   local sharedDisplay = Private.BlizzardAuraDisplay
-  if sharedDisplay and sharedDisplay.SharedRowBeforeEdit then sharedDisplay.SharedRowBeforeEdit(data) end
+  if not editedFilter and sharedDisplay and sharedDisplay.SharedRowBeforeEdit then
+    sharedDisplay.SharedRowBeforeEdit(data, nil, true)
+  end
   local oldSnapshot
   if Private.ModernizeNeedsOldSnapshot(data) then
     oldSnapshot = Private.GetMigrationSnapshot(data.uid)
@@ -4660,8 +4669,49 @@ function Private.Add(data, simpleChange)
     Private.SetMigrationSnapshot(data.uid, data)
   end
   local ok = xpcall(WeakAuras.PreAdd, Private.GetErrorHandlerUid(data.uid, "PreAdd"), data, oldSnapshot)
+  if editedFilter and sharedDisplay and sharedDisplay.SharedRowBeforeEdit then
+    -- A rejected replacement must never become the owner of a live filter.
+    -- A rejected in-place edit has already touched the old settings.
+    if ok then
+      sharedDisplay.SharedRowBeforeEdit(data, nil, true, editedFilter, parked)
+    elseif WeakAuras.GetData(data.id) == data then
+      sharedDisplay.SharedRowBeforeEdit(data)
+    end
+  end
   if ok then
     pAdd(data, simpleChange)
+  end
+end
+
+-- Only the ID inputs and the importer's exact comparison know which fields
+-- changed. Ordinary Add callers always take the full invalidation path.
+function Private.AddSharedRowUpdate(data, editedFilter, parked)
+  Private.TimeMachine:DestroyTheUniverse(data.id)
+  Private.Add(data, nil, editedFilter, parked)
+end
+
+-- Combat can resume the live UI between two steps of a pack update.
+-- A subsequent pAdd collapses the icon and resets its trigger state,
+-- but a load scan leaves an already loaded icon alone. With the final
+-- hierarchy in place, restore only that missing Modern state. A plain
+-- row plan excludes custom actions, conditions and extra triggers.
+function Private.RestoreImportedRowMember(data, plans)
+  if paused or not importing or WeakAuras.IsOptionsOpen() then return end
+  local id = data.id
+  local state, entry = triggerState[id], Private.regions[id]
+  if not Private.loaded[id] or not state or state.show ~= nil or not entry or not entry.region
+    or entry.region.toShow or not data.parent or WeakAuras.GetData(id) ~= data then return end
+  local group = WeakAuras.GetData(data.parent)
+  if not group or not group.blizzardFlow then return end
+  local plan = plans[group]
+  if plan == nil then
+    plan = Private.BlizzardAuraDisplay.SharedRowPlan(group) or false
+    plans[group] = plan
+  end
+  local index = plan and plan.indices[id]
+  if index and plan.members[index] == data then
+    Private.triggerTypes.secretAura.LoadDisplays({[id] = true})
+    return true
   end
 end
 
@@ -4932,6 +4982,10 @@ function Private.ReleaseClone(id, cloneId, regionType)
   -- Release timer helpers when the clone actually retires, including frames
   -- held out of the pool until combat ends.
   if region then Private.AuraEnvironmentWrappedSystem.ReleaseClone(id, cloneId) end
+  -- Finish has run. Reusing this clone ID must start with fresh conditions,
+  -- even when the retired frame has to wait for combat to end.
+  local owner = region and triggerState and triggerState[id]
+  if owner and owner.activatedConditions then owner.activatedConditions[cloneId] = nil end
   -- ForeverAuras (1.4.6-dev.26, Astra's dev.24 review, P2): the wand lockout gate is retired with
   -- the clone, before the frame goes to any pool or is held, so its next owner cannot inherit a hide.
   if region and region.secretLockoutGate and Private.SetRegionLockoutGate then Private.SetRegionLockoutGate(region, nil) end
@@ -4941,6 +4995,12 @@ end
 -- Keep the old frame out of both pools until its row, overlays and any
 -- deferred hide have all finished. Each clone enters this path only once.
 function Private.RetireCloneFrame(region, regionType, hide)
+  -- Finish has used the old custom text. Drop the result and its throttle
+  -- before this frame can be assigned to a different display.
+  local values = region.values
+  if values then
+    values.custom, values.lastCustomTextUpdate, values.customTextUpdated = nil, nil, false
+  end
   -- A later raid-frame notification must never move the frame's next owner.
   if anchor_unitframe_monitor then anchor_unitframe_monitor[region] = nil end
   local deferredHide = Private.TakeDeferredCloneVisibility(region)
@@ -6213,56 +6273,51 @@ do
   local UpdateFakeTimesHandle
 
   local function UpdateFakeTimers()
+    if not UpdateFakeTimesHandle or not WeakAuras.IsOptionsOpen() then return end
     local suspended = Private.PauseAllDynamicGroups()
-    -- ForeverAuras: protected so an aura's failing update cannot leave every
-    -- dynamic group suspended (see ApplyStatesToRegions); the error is
-    -- reported with its traceback and the groups are resumed regardless.
+    -- Resume the groups even if one preview raises an error.
     xpcall(function()
-    local t = GetTime()
-    for id, triggers in pairs(triggerState) do
-      local changed = false
-      for triggernum, triggerData in ipairs(triggers) do
-        for id, state in pairs(triggerData) do
-          if state.progressType == "timed" then
-            local expirationTime = state.expirationTime
-            local duration = state.duration
-            if expirationTime and type(expirationTime) == "number" and expirationTime < t
-               and duration and type(duration) == "number" and duration > 0
-            then
-              state.expirationTime = t + state.duration
-              state.changed = true
-              changed = true
+      local t = GetTime()
+      for id, visible in pairs(visibleFakeStates) do
+        local triggers = visible and triggerState[id]
+        if triggers then
+          local changed = false
+          for triggernum, triggerData in ipairs(triggers) do
+            for id, state in pairs(triggerData) do
+              if state.progressType == "timed" then
+                local expirationTime = state.expirationTime
+                local duration = state.duration
+                if expirationTime and type(expirationTime) == "number" and expirationTime < t
+                   and duration and type(duration) == "number" and duration > 0
+                then
+                  state.expirationTime = t + state.duration
+                  state.changed = true
+                  changed = true
+                end
+              end
             end
+          end
+          if changed then
+            Private.UpdatedTriggerState(id)
           end
         end
       end
-      if changed then
-        Private.UpdatedTriggerState(id)
-      end
-    end
     end, geterrorhandler())
     Private.ResumeAllDynamicGroups(suspended)
   end
 
   function Private.SetFakeStates()
-    if UpdateFakeTimesHandle then
-      return
-    end
-
-    for id, states in pairs(triggerState) do
-      local changed
-      for triggernum in ipairs(states) do
-        changed = Private.SetAllStatesHidden(id, triggernum) or changed
-      end
-      if changed then
-        Private.UpdatedTriggerState(id)
-      end
-    end
+    if UpdateFakeTimesHandle then return end
+    -- ShowOptions just paused and hid live states. Only the sample clock
+    -- needs starting here, including after a combat-forced close.
     UpdateFakeTimesHandle = timer:ScheduleRepeatingTimer(UpdateFakeTimers, 1)
   end
 
   function Private.ClearFakeStates()
-    timer:CancelTimer(UpdateFakeTimesHandle)
+    if UpdateFakeTimesHandle then
+      timer:CancelTimer(UpdateFakeTimesHandle)
+      UpdateFakeTimesHandle = nil
+    end
     for id in pairs(triggerState) do
       Private.FakeStatesFor(id, false)
     end
@@ -6322,14 +6377,70 @@ end
 
 --- @type fun(id: auraId, triggernum: integer, cloneId: string)
 local function stopAutoHideTimer(id, triggernum, cloneId)
-  if(timers[id] and timers[id][triggernum] and timers[id][triggernum][cloneId]) then
-    local record = timers[id][triggernum][cloneId];
-    if (record.handle) then
-      timer:CancelTimer(record.handle);
+  local trigger = timers[id] and timers[id][triggernum]
+  local record = trigger and trigger[cloneId]
+  if record then
+    trigger[cloneId] = nil
+    Private.ReleaseAutoHideRecord(record)
+  end
+end
+
+-- Keep a small supply of cleared records across all displays. AceTimer keeps
+-- cancelled callbacks queued until their deadline. Only numbers travel with
+-- the callback, so it cannot hold a clone or reach a later use of its slot.
+do
+  local slots, free = setmetatable({}, { __mode = "v" }), {}
+  -- Keep the callback metadata in the array part of the record. Even
+  -- bursts beyond the spare limit avoid growing a second set of hash keys.
+  local SLOT, TICKET, OWNER, TRIGGER = 1, 2, 3, 4
+  local serial = 0
+
+  function Private.TakeAutoHideRecord()
+    local n = #free
+    if n > 0 then
+      local record = free[n]
+      free[n] = nil
+      return record
     end
-    record.handle = nil;
-    record.expirationTime = nil;
-    record.state = nil
+    local slot = #slots + 1
+    local record = { slot, nil, nil, nil }
+    slots[slot] = record
+    return record
+  end
+
+  function Private.ReleaseAutoHideRecord(record)
+    local handle = record.handle
+    record.handle, record[TICKET], record.expirationTime = nil, nil, nil
+    record[OWNER], record[TRIGGER], record.state = nil, nil, nil
+    if handle then timer:CancelTimer(handle) end
+    if record[SLOT] <= 64 then
+      free[#free + 1] = record
+    else
+      slots[record[SLOT]] = nil
+    end
+  end
+
+  function Private.ArmAutoHideTimer(record, id, triggernum, delay)
+    serial = serial + 1
+    record[TICKET], record[OWNER], record[TRIGGER] = serial, id, triggernum
+    record.handle = timer:ScheduleTimerFixed(Private.RunAutoHideTimer, delay, record[SLOT], serial)
+  end
+
+  function Private.RunAutoHideTimer(slot, ticket)
+    local record = slots[slot]
+    if not record or record[TICKET] ~= ticket or not record.handle then return end
+    local state, id, triggernum = record.state, record[OWNER], record[TRIGGER]
+    -- The update may immediately retire or rearm this very record.
+    record.handle, record[TICKET], record.state = nil, nil, nil
+    record[OWNER], record[TRIGGER] = nil, nil
+    if state and state.show ~= false and state.show ~= nil then
+      state.show = false
+      state.changed = true
+      if Private.watched_trigger_events[id] and Private.watched_trigger_events[id][triggernum] then
+        Private.AddToWatchedTriggerDelay(id, triggernum)
+      end
+      Private.UpdatedTriggerState(id)
+    end
   end
 end
 
@@ -6357,39 +6468,34 @@ local function startStopTimers(id, cloneId, triggernum, state)
   elseif type(state.autoHide) == "number" then
     expirationTime = state.autoHide
   end
-  if issecretvalue(expirationTime) then
+  if issecretvalue(expirationTime) or type(expirationTime) ~= "number" then
     stopAutoHideTimer(id, triggernum, cloneId)
     return
   end
 
   timers[id] = timers[id] or {};
   timers[id][triggernum] = timers[id][triggernum] or {};
-  timers[id][triggernum][cloneId] = timers[id][triggernum][cloneId] or {};
-  local record = timers[id][triggernum][cloneId];
-  if (record.expirationTime ~= expirationTime or record.state ~= state) then
-    if (record.handle ~= nil) then
-      timer:CancelTimer(record.handle);
-    end
-
-    if expirationTime and type(expirationTime) == "number" then
-      record.handle = timer:ScheduleTimerFixed(
-        function()
-          if (state.show ~= false and state.show ~= nil) then
-            state.show = false;
-            state.changed = true;
-
-            -- if the trigger has updated then check to see if it is flagged for WatchedTrigger and send to queue if it is
-            if Private.watched_trigger_events[id] and Private.watched_trigger_events[id][triggernum] then
-              Private.AddToWatchedTriggerDelay(id, triggernum)
-            end
-            Private.UpdatedTriggerState(id);
-          end
-        end,
-        expirationTime - GetTime());
-      record.expirationTime = expirationTime;
-      record.state = state
-    end
+  local trigger = timers[id][triggernum]
+  local record = trigger[cloneId]
+  if not record then
+    record = Private.TakeAutoHideRecord()
+    trigger[cloneId] = record
   end
+  if record.expirationTime == expirationTime and rawequal and rawequal(record.state, state) then return end
+  local delay = expirationTime - GetTime()
+  if record.handle then
+    -- A trigger may replace its state table on every event. For the same
+    -- deadline the pending callback only needs the latest table. Preserve
+    -- AceTimer's minimum delay when the old deadline is already imminent.
+    if record.expirationTime == expirationTime and delay >= 0.01 then
+      record.state = state
+      return
+    end
+    timer:CancelTimer(record.handle)
+  end
+  Private.ArmAutoHideTimer(record, id, triggernum, delay)
+  record.expirationTime = expirationTime
+  record.state = state
 end
 
 local function ApplyStateToRegion(id, cloneId, region, parent)
@@ -6464,28 +6570,66 @@ end
 
 local ApplyStatesToRegions
 do
+  -- Unchanged siblings in a single-trigger display already have their state.
+  -- Recognize only our own empty slot zero. Custom code may have filled or
+  -- replaced it, or assigned a real state. Neither the frame nor the slot
+  -- should stay alive because it appeared in this index.
+  local emptySlots = setmetatable({}, {__mode = "kv"})
+  local function CurrentClone(id, cloneId, state)
+    local region = clones[id] and clones[id][cloneId]
+    if not region or not region.toShow or not rawequal(region.state, state) then return false end
+    local base, bound = Private.regions[id], region.states
+    if not base or not base.region or not bound or getmetatable(bound) ~= nil
+        or not rawequal(bound[1], state) then return false end
+    local slot, extra = emptySlots[region], triggerState[id][0]
+    if not extra or extra[cloneId] or extra[""] or not slot or (issecretvalue and issecretvalue(bound[0]))
+        or not rawequal(bound[0], slot) or getmetatable(slot) ~= nil or next(slot) then return false end
+    local global = Private.GetGlobalConditionState()
+    return rawequal(bound[-1], global[cloneId] or global[""])
+  end
+
   local function ApplyShownStates(id, activeTrigger, states, data, parent)
     for cloneId, state in pairs(states) do
-      if (state.show) then
+      -- A preceding update may have replaced the trigger configuration.
+      local single = cloneId ~= "" and activeTrigger == 1 and triggerState[id].numTriggers == 1 and rawequal
+      if state.show and not (single and not state.changed and CurrentClone(id, cloneId, state)) then
         local region = Private.EnsureRegion(id, cloneId);
         local applyChanges = not region.toShow or state.changed or region.state ~= state
         region.state = state
         region.states = region.states or {}
-        for triggernum = -1, triggerState[id].numTriggers do
-          local triggerState
-          if triggernum == activeTrigger then
-            triggerState = state
+        if single and triggerState[id].numTriggers == 1 then
+          -- Bind the three known slots directly. No additional lookup is
+          -- needed for the active state or an existing auxiliary map.
+          local global = Private.GetGlobalConditionState()
+          region.states[-1] = global[cloneId] or global[""] or {}
+          local extra = triggerState[id][0] or WeakAuras.GetTriggerStateForTrigger(id, 0)
+          local slot = extra[cloneId] or extra[""]
+          if slot then
+            emptySlots[region] = nil
           else
-            local triggerStates = WeakAuras.GetTriggerStateForTrigger(id, triggernum)
-            triggerState = triggerStates[cloneId] or triggerStates[""] or {}
+            slot = {}
+            emptySlots[region] = slot
           end
-          if triggernum > 0 then
-            applyChanges = applyChanges or region.states[triggernum] ~= triggerState or (triggerState and triggerState.changed)
-                         or region.states[triggernum] ~= triggerState
-                         or (triggerState and triggerState.changed)
-          end
+          region.states[0] = slot
+          applyChanges = applyChanges or region.states[1] ~= state
+          region.states[1] = state
+        else
+          for triggernum = -1, triggerState[id].numTriggers do
+            local triggerState
+            if triggernum == activeTrigger then
+              triggerState = state
+            else
+              local triggerStates = WeakAuras.GetTriggerStateForTrigger(id, triggernum)
+              triggerState = triggerStates[cloneId] or triggerStates[""] or {}
+            end
+            if triggernum > 0 then
+              applyChanges = applyChanges or region.states[triggernum] ~= triggerState or (triggerState and triggerState.changed)
+                           or region.states[triggernum] ~= triggerState
+                           or (triggerState and triggerState.changed)
+            end
 
-          region.states[triggernum] = triggerState
+            region.states[triggernum] = triggerState
+          end
         end
 
         if (applyChanges) then
@@ -6539,15 +6683,24 @@ Private.callbacks:RegisterCallback("Rename", function(_, uid, oldId, newId)
 end)
 
 function Private.SendDelayedWatchedTriggers()
-  if WeakAuras.IsOptionsOpen() then
+  local id, watched = next(delayed_watched_trigger)
+  if not id or WeakAuras.IsOptionsOpen() then return end
+  -- Observers can queue work and flush recursively. Pop before dispatch so
+  -- subsequent state updates never revisit owners with no pending work.
+  if not next(delayed_watched_trigger, id) then
+    delayed_watched_trigger[id] = nil
+    Private.ScanEventsWatchedTrigger(id, watched)
     return
   end
-  for id in pairs(delayed_watched_trigger) do
-    local watched = delayed_watched_trigger[id]
-    -- Since the observers are themselves observable, we set the list of observers to
-    -- empty here.
-    delayed_watched_trigger[id] = {}
-    Private.ScanEventsWatchedTrigger(id, watched)
+  -- Only multiple pending owners need a snapshot to tolerate table mutation.
+  local pending = {}
+  for owner in pairs(delayed_watched_trigger) do pending[#pending + 1] = owner end
+  for _, owner in ipairs(pending) do
+    local list = delayed_watched_trigger[owner]
+    if list then
+      delayed_watched_trigger[owner] = nil
+      Private.ScanEventsWatchedTrigger(owner, list)
+    end
   end
 end
 

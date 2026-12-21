@@ -17,6 +17,41 @@ local baseCache = {}
 local cacheGeneration = 0
 local ReadSpellCooldownInfo
 
+-- A dynamic request can visit a different spell each frame. Keep a working
+-- set for ordinary cooldowns, but retire older raw answers, native timers and
+-- display variants together. Never evict this generation's reads, including
+-- the raw sweep before any display has asked for a variant. GCD flags and
+-- real cooldown history are evidence across generations and stay independent.
+local cacheKeys, cacheHand = {}, 1
+local CACHE_TARGET, KEEP_GENERATIONS = 128, 16
+local function TrimSpellCache(budget, target)
+  local oldest = cacheGeneration - KEEP_GENERATIONS
+  for i = 1, budget do
+    local count = #cacheKeys
+    if count <= target then break end
+    if cacheHand > count then cacheHand = 1 end
+    local id = cacheKeys[cacheHand]
+    local base = baseCache[id]
+    if (base.generation or 0) < oldest and (base.rawGeneration or 0) < oldest then
+      baseCache[id], cooldownCache[id] = nil, nil
+      cacheKeys[cacheHand] = cacheKeys[count]
+      cacheKeys[count] = nil
+    else
+      cacheHand = cacheHand + 1
+    end
+  end
+end
+
+local function NewSpellBase(id)
+  -- An unusually large set of new IDs in one generation should not grow
+  -- the backlog faster than subsequent generations can drain it.
+  if #cacheKeys >= CACHE_TARGET then TrimSpellCache(2, CACHE_TARGET - 1) end
+  local base = {}
+  baseCache[id] = base
+  cacheKeys[#cacheKeys + 1] = id
+  return base
+end
+
 -- isOnGCD is authoritative only while handling SPELL_UPDATE_COOLDOWN.
 function Private.UpdateSpellCooldownGCD(spellID)
   local info = ReadSpellCooldownInfo(spellID, "cooldown info query (GCD flags)")
@@ -97,6 +132,8 @@ local function BeginCacheFrame()
   if cooldownCacheFrame ~= now then
     cooldownCacheFrame = now
     cacheGeneration = cacheGeneration + 1
+    -- Drain an old burst incrementally. No timers, events or full cache walks.
+    if #cacheKeys > CACHE_TARGET then TrimSpellCache(8, CACHE_TARGET) end
   end
 end
 
@@ -112,7 +149,7 @@ end
 function ReadSpellCooldownInfo(spellID, counter)
   BeginCacheFrame()
   local base = baseCache[spellID]
-  if not base then base = {}; baseCache[spellID] = base end
+  if not base then base = NewSpellBase(spellID) end
   local info = C_Spell.GetSpellCooldown(spellID)
   base.rawInfo, base.rawGeneration = info, cacheGeneration
   Private.HitchCount(counter)
@@ -208,7 +245,7 @@ function ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
     end
     return base.valid and base or nil
   end
-  if not base then base = {}; baseCache[spellID] = base end
+  if not base then base = NewSpellBase(spellID) end
   base.generation, base.timerOwed = cacheGeneration, nil
   local info
   local rawAvailable = base.rawGeneration == cacheGeneration
@@ -226,8 +263,19 @@ function ReadSpellBase(spellID, wantFreshGCD, readinessOnly)
   -- (dev.106, Astra's dev.105 review) the cache core's own queries, counted whether or not the spell has
   -- data: the two reads above, then the derived reads below; not every cooldown API call of the addon
   if not info then knownOnCooldown[spellID] = nil end
+  local wasValid = base.valid
   base.valid = (info or charges) ~= nil
-  if not base.valid then return end
+  if not base.valid then
+    -- An unavailable spell can remain watched. Do not pin the previous
+    -- snapshot or its timer in the base while invalid reads keep it hot.
+    base.info, base.charges, base.cooldown = nil, nil, nil
+    base.chargeDuration, base.unfiltered, base.count = nil, nil, nil
+    base.rawInfo = nil
+    -- Drop ownership once on a transition to missing. An outer caller may
+    -- still be finishing its previous read, so leave its table untouched.
+    if wasValid then cooldownCache[spellID] = nil end
+    return
+  end
   base.info, base.charges = info, charges
   -- Only the readiness sweep may defer creating a duration object.
   -- A public, enabled but inactive spell with no charges needs no timer
@@ -291,6 +339,16 @@ end
 -- when the spell has cooldown data.
 function FillSpellCooldownData(result, base, spellID, track, showGCD, showLossOfControl)
   wipe(result)
+  -- Only a readiness sweep with public enabled + inactive flags, no
+  -- charges and no wand work may defer its timer. It needs no display
+  -- calculations. The caller already marked this variant non-reusable.
+  if base.timerOwed and track == "cooldown" and not showGCD and not showLossOfControl then
+    knownOnCooldown[spellID] = nil
+    result.ready, result.count = true, base.count
+    result.conditionOnCooldown, result.onCooldown = false, false
+    result.wandLockout, result.gcdOnly, result.paused = false, false, false
+    return true
+  end
   local info, charges, cooldown, zero = base.info, base.charges, base.cooldown, base.zero
   -- ForeverAuras (1.4.6-dev.15, "Wand auto-shots trigger cooldown auras" report; corrected in dev.19 after
   -- Astra's dev.17 review): a wand shot puts Shoot's lockout on every spell, and the GCD-free timer read
@@ -651,6 +709,7 @@ Private.memoryRootAccessors["SpellCooldown: gcdStates"] = function() return gcdS
 Private.memoryRootAccessors["SpellCooldown: gcdStateSince"] = function() return gcdStateSince end
 Private.memoryRootAccessors["SpellCooldown: knownOnCooldown"] = function() return knownOnCooldown end
 Private.memoryRootAccessors["SpellCooldown: baseCache"] = function() return baseCache end
+Private.memoryRootAccessors["SpellCooldown: cooldownCache"] = function() return cooldownCache end
 Private.memoryRootAccessors["SpellCooldown: customStateScratch"] = function() return customStateScratch end
 
 -- ForeverAuras (1.4.2-dev.1, Dan's Earth Shock report: the icon stays desaturated in

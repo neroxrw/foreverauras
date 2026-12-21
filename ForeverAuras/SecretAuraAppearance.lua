@@ -1298,7 +1298,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
   for index, element in ipairs(data.subRegions or {}) do
     -- Match Icon's lazy inner/outer anchors. Use only the configured
     -- dimensions, during native initialization or an explicit restyle.
-    if native.groupClone and type(element.anchor_point) == "string" then
+    if native.compactIcon and type(element.anchor_point) == "string" then
       local prefix = element.anchor_point:sub(1, 6)
       local area = prefix == "INNER_" and "inner" or prefix == "OUTER_" and "outer"
       if area and not native[area] then
@@ -1326,7 +1326,7 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         native.bar:SetFrameLevel(level)
       end
     elseif element.type == "subbackground" and (native.memberMarkHolder or (data.regionType == "icon"
-      and (native.groupClone or trigger and trigger.unit == "nameplate") and not native.bar and not native.sharedElements[index])) then
+      and (native.compactIcon or trigger and trigger.unit == "nameplate") and not native.bar and not native.sharedElements[index])) then
       -- The icon already has a base frame. Keep the draw order without
       -- another empty frame. A reused artwork index still needs cleanup.
       base:SetFrameLevel(button:GetFrameLevel() + index * 3 + 3)

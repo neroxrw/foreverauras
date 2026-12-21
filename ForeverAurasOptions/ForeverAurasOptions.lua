@@ -240,6 +240,17 @@ local odb;
 --- @type boolean?
 local reopenAfterCombat = false;
 local loadedFrame = CreateFrame("Frame");
+-- Combat can end before aura restrictions lift. Let the live readers
+-- resume before the editor parks them again. Listen only while waiting.
+local reopenQueued
+local function ReopenWhenReady()
+  reopenQueued = nil
+  if not reopenAfterCombat or InCombatLockdown() then return end
+  if C_Secrets and C_Secrets.ShouldAurasBeSecret() then return end
+  loadedFrame:UnregisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+  reopenAfterCombat = nil
+  if not frame or not frame:IsShown() then WeakAuras.ShowOptions() end
+end
 loadedFrame:RegisterEvent("ADDON_LOADED");
 loadedFrame:RegisterEvent("PLAYER_REGEN_ENABLED");
 loadedFrame:RegisterEvent("PLAYER_REGEN_DISABLED");
@@ -285,10 +296,11 @@ loadedFrame:SetScript("OnEvent", function(self, event, addon)
       xpcall(WeakAuras.HideOptions, geterrorhandler())
       OptionsPrivate.hidingForCombat = nil
     end
-  elseif (event == "PLAYER_REGEN_ENABLED") then
-    if (reopenAfterCombat) then
-      reopenAfterCombat = nil;
-      WeakAuras.ShowOptions()
+  elseif event == "PLAYER_REGEN_ENABLED" or event == "ADDON_RESTRICTION_STATE_CHANGED" then
+    if reopenAfterCombat and not reopenQueued then
+      if event == "PLAYER_REGEN_ENABLED" then self:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED") end
+      reopenQueued = true
+      C_Timer.After(0, ReopenWhenReady)
     end
   end
 end);
@@ -960,6 +972,11 @@ function OptionsPrivate.DeleteAuras(auras, parents)
 end
 
 function WeakAuras.ShowOptions(msg)
+  -- A manual open supersedes any outstanding automatic reopen.
+  if reopenAfterCombat then
+    loadedFrame:UnregisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+    reopenAfterCombat = nil
+  end
   local sharedDisplay = OptionsPrivate.Private.BlizzardAuraDisplay
   if sharedDisplay and sharedDisplay.SharedRowSuspend then sharedDisplay.SharedRowSuspend(true) end
   local firstLoad = not(frame);

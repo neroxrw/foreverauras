@@ -674,6 +674,13 @@ do
     end
     return 8
   end
+  -- Used only after SharedCloneLayout validates the entire dense child list.
+  -- Its optional ninth child is a non-rendering aggregate. The lane geometry
+  -- remains fixed even when fewer selectors need to participate.
+  local function SelectorCount(group)
+    return math.min(8,#group.controlledChildren)
+  end
+
   -- A snapshot of the addon's own tracking state. No native aura, text
   -- or layout reads and no request to register, enable or refresh a list.
   function WeakAuras.GetSharedTrackerStatus(id)
@@ -699,7 +706,8 @@ do
       if not parent or not parent.toShow then return "Tracker not active" end
       -- The parent can be shown just for prewarming in an excluded zone.
       local loaded, ordinary = 0, 0
-      for index=1,8 do
+      local count=SelectorCount(group)
+      for index=1,count do
         local child=group.controlledChildren[index]
         if WeakAuras.IsAuraLoaded(child) then loaded=loaded+1 end
         local region=WeakAuras.GetRegion(child)
@@ -708,9 +716,9 @@ do
       end
       if ordinary>0 then return ("Using separate readers - %d active filters"):format(ordinary) end
       if loaded==0 then return "Tracker inactive - no spell filters loaded (check Load settings)" end
-      return ("Waiting for readers - %d of 8 spell filters loaded"):format(loaded)
+      return ("Waiting for readers - %d of %d spell filters loaded"):format(loaded,count)
     end
-    for i=1,8 do
+    for i=1,#s.members do
       if not s.rows[i] and WeakAuras.IsAuraLoaded(s.members[i]) then
         local region=WeakAuras.GetRegion(s.members[i])
         if region and region.faGroupClones and region.faGroupClones.memberPending then
@@ -847,7 +855,8 @@ do
   end
 
   local function SameMembers(s,group)
-    for i=1,8 do
+    if #s.members~=SelectorCount(group) then return false end
+    for i=1,#s.members do
       if s.members[i]~=group.controlledChildren[i] then return false end
     end
     return true
@@ -901,7 +910,7 @@ do
     Layout.ResetSpans(s)
     if not Layout.Origin(s,group,r.region,r.height) then return false end
     r.spacing,r.step=gap,pitch
-    for i=1,8 do
+    for i=1,#s.members do
       local row=s.rows[i]
       if row then
         if D.CarrierPixelScale(row.region)~=s.scale then return false end
@@ -935,7 +944,7 @@ do
     Bind(b.host,b.n>0,refresh)
     if b.host.faPending~=nil or b.host.faEnabled~=(b.n>0) then error("reader change refused") end
     if b.owner.cancelled then error("reader retired") end
-    if b.n==8 and b.unit and D.FrameReminderReader then D.FrameReminderReader(b,true) end
+    if b.unit and b.n==#b.owner.members and D.FrameReminderReader then D.FrameReminderReader(b,true) end
   end
 
   -- During a restricted first load, collect the selectors on NEW, hidden,
@@ -961,7 +970,7 @@ do
     if left>0 then
       local delay=s.newSelector and 0
       s.newSelector=nil
-      for i=1,8 do
+      for i=1,#s.members do
         if not s.rows[i] then
           local id=s.members[i]
           local entry=Private.regions[id]
@@ -994,10 +1003,14 @@ do
     local eligible=r.dx==-1 and r.width==r.data.width and r.height==r.data.height and not r.needFacts
       and not r.perUnit and not r.centered and r.filter=="HELPFUL"
       and r.candidates and r.candidates.includeSpellIDs and next(r.candidates.includeSpellIDs)
-      and (pool and pool.group==group or D.SharedCloneLayout(group))
-    local i
+      -- An editor change can mutate the same group table. Recheck its
+      -- dense child list before using the selector count, even on recovery.
+      and D.SharedCloneLayout(group)
+    local i,count
     if eligible then
-      for k=1,8 do if group.controlledChildren[k]==r.data.id then i=k; break end end
+      count=SelectorCount(group)
+      if s and not SameMembers(s,group) then error("member order changed") end
+      for k=1,count do if group.controlledChildren[k]==r.data.id then i=k; break end end
     end
     if not i then
       if s and next(s.rows) then Readers.Abort(s,r) end
@@ -1025,7 +1038,7 @@ do
     -- During a partial import a sibling may already own ordinary lists.
     -- Keep the whole row ordinary until all those entries have parked.
     if not pool then
-      for k=1,8 do
+      for k=1,count do
         local peer=WeakAuras.GetRegion(group.controlledChildren[k])
         local other=peer and peer.faGroupClones
         if other and not other.shared and (other.shown or not (s and s.converted) and other.entries and next(other.entries)) then
@@ -1051,7 +1064,7 @@ do
       if not Layout.CheckSpan(s) then error("unsupported tracker span") end
       s.reason="row anchors"
       s.ends[0]=s.start
-      for k=1,8 do
+      for k=1,count do
         s.members[k]=group.controlledChildren[k]
         s.cells[k]={}
         s.ends[k]=Layer(s.start)
@@ -1175,7 +1188,7 @@ do
       end
       local token={result=r,entry=e,done=0}
       local spec={
-        -- The whole row clips after eight. The native pool still initializes
+        -- The whole row clips after at most eight. The native pool initializes
         -- ten buttons. Only eight per group can ever enter the visible row.
         maxFrameCount=8,candidateFilters=r.candidates,sortMethod=r.sortMethod,sortDirection=r.sortDirection,
         layout=Layout.Options(s,i),
@@ -1357,13 +1370,13 @@ do
     local eligible,width,height=D.SharedCloneLayout(group)
     if not eligible then return end
     local pool=parent.faMemberPool or {}
-    parent.faMemberPool,pool.group=pool,group
+    parent.faMemberPool=pool
     local cold=pool.s
     -- A staged pool has never been shown. Keep its selector identities
     -- but let it refit after an editor interruption, before publication.
     if cold and not SameMembers(cold,group) then return end
     local rows,lanes={}
-    for i=1,8 do
+    for i=1,SelectorCount(group) do
       local id=group.controlledChildren[i]
       local region=WeakAuras.GetRegion(id)
       local r=region and region.faGroupClones
@@ -1425,7 +1438,7 @@ do
   local function Current(job,verify)
     local s=job.pool.s
     if job.parent.faMemberReaders or job.parent~=WeakAuras.GetRegion(job.id) or not job.parent.toShow then return end
-    for i=1,8 do
+    for i=1,#s.members do
       local r=job.rows[i]
       local view=s.rows[i]
       if r then
@@ -1460,7 +1473,7 @@ do
     -- Park every old chain before connecting any shared endpoint.
     -- Otherwise the inactive ordinary buttons still depend on the
     -- preceding shared totals. Repaint restores these links on fallback.
-    for i=1,8 do
+    for i=1,#s.members do
       local region=WeakAuras.GetRegion(s.members[i])
       local row=region and region.faGroupClones
       if row then
@@ -1485,7 +1498,7 @@ do
   local function RetireStep(job,left)
     local s=job.retire
     local start,count=debugprofilestop(),0
-    while job.index<=8 do
+    while job.index<=#s.members do
       local r=job.rows[job.index]
       local unit,e
       if r and r.shared==s and r.ordinaryEntries then unit,e=next(r.ordinaryEntries,job.slot) end
@@ -1511,7 +1524,7 @@ do
       return true
     end
     local s=job.pool.s
-    while job.index<=8 do
+    while job.index<=#s.members do
       local r=s.rows[job.index]
       if r then
         local unit=r.units[job.slot]
@@ -1563,7 +1576,7 @@ do
   local function SplitStep(job)
     local s=job.split
     if s.cancelled or s.busy or active[job.id]~=s then return end
-    while job.index<=8 do
+    while job.index<=#s.members do
       local r=s.rows[job.index]
       local unit=r and r.shown and r.units and r.units[job.slot]
       if unit then
@@ -1739,7 +1752,7 @@ do
     if s.cancelled then error("retired during setup") end
     if s.collecting then
       local complete=true
-      for i=1,8 do if not s.rows[i] then complete=false; break end end
+      for i=1,#s.members do if not s.rows[i] then complete=false; break end end
       if complete then Publish(s) end
     else
       s.start:Show()

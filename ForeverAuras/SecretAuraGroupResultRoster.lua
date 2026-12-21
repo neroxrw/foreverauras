@@ -415,8 +415,8 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   -- can use the same incomplete-roster check as combat exit.
   local checkBindings = refresh == "combatExit" or refresh == "restrictions"
     and clones and not clones.needFacts and not clones.perUnit and OrdinaryStatus(state,trigger,filters)
-  local shareRoster = multipleRows and state.ready and state.info
-    and (refresh == "roster" or checkBindings and not state.info.complete)
+  local shareRoster = state.ready and state.info
+    and (refresh == "roster" or multipleRows and checkBindings and not state.info.complete)
     and OrdinaryStatus(state, trigger, filters)
   -- An unchanged row below discards its calculations. Hand those four
   -- temporary tables to the next comparable row in this dispatch. A row

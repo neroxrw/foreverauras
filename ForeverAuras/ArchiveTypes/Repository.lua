@@ -13,6 +13,19 @@ Repository store type. This is a meta-archive of sorts.
 
 local Archivist = select(2, ...).Archivist
 
+-- ReadOnly stores save their image at creation. Close drops the live
+-- table from Archivist's lookups without writing over that image.
+local function CloseSnapshot(id)
+  if Archivist.activeStores.ReadOnly[id] then
+    Archivist:Close("ReadOnly", id)
+  end
+end
+
+local function DeleteSnapshot(id, force)
+  CloseSnapshot(id)
+  Archivist:Delete("ReadOnly", id, force)
+end
+
 local subStoreMethods = {
   Validate = function(self)
     if type(self.id) ~= "string" or not Archivist:Check("ReadOnly", self.id) then
@@ -24,20 +37,27 @@ local subStoreMethods = {
   end,
   Set = function(self, data)
     if type(self.id) == "string" then
-      Archivist:Delete("ReadOnly", self.id, true)
+      DeleteSnapshot(self.id, true)
     end
-    local store, storeID = Archivist:Create("ReadOnly", nil, data)
+    local _, storeID = Archivist:Create("ReadOnly", nil, data)
+    -- The caller may modernize this same table as soon as Set returns.
+    Archivist:Close("ReadOnly", storeID)
     self.id = storeID
     self.timestamp = time()
   end,
   Load = function(self) -- convenience method
-    return Archivist:Load("ReadOnly", self.id)
+    -- Leave a separately opened handle with its owner.
+    local open = Archivist.activeStores.ReadOnly[self.id]
+    if open then return open end
+    local data = Archivist:Load("ReadOnly", self.id)
+    Archivist:Close("ReadOnly", self.id)
+    return data
   end,
   Close = function(self) -- convenience method
-    return Archivist:Close("ReadOnly", self.id)
+    CloseSnapshot(self.id)
   end,
   Delete = function(self)
-    Archivist:Delete("ReadOnly", self.id)
+    DeleteSnapshot(self.id)
     self.id = nil
   end,
 }

@@ -643,6 +643,8 @@ local function ImportNow(data, children, target, linkedAuras, sender, callbackFu
     delayedImport:RegisterEvent("PLAYER_REGEN_ENABLED")
     delayedImport:SetScript("OnEvent", function()
       delayedImport:UnregisterEvent("PLAYER_REGEN_ENABLED")
+      -- Unregistering alone keeps this pack and its callback on the frame.
+      delayedImport:SetScript("OnEvent", nil)
       ImportNow(data, children, target, linkedAuras, sender, callbackFunc)
     end)
     return
