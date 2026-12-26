@@ -5685,7 +5685,11 @@ function GenericTrigger.GetDelay(data)
 end
 
 function GenericTrigger.GetTsuConditionVariables(id, triggernum)
-  local ok, variables = xpcall(events[id][triggernum].tsuConditionVariables, Private.GetErrorHandlerId(id, L["Custom Variables"]));
+  -- An anchor can be built before its other-class trigger is registered.
+  -- Resolve the provider on each request so editor preparation can supply it later.
+  local event = events[id] and events[id][triggernum]
+  if not event or not event.tsuConditionVariables then return end
+  local ok, variables = xpcall(event.tsuConditionVariables, Private.GetErrorHandlerId(id, L["Custom Variables"]));
   if ok then
     return variables
   end
@@ -5728,9 +5732,12 @@ function GenericTrigger.GetOverlayInfo(data, triggernum)
           count = variables.additionalProgress;
         end
       else
+        -- Deferred bars have no registered OPTIONS handler to ask for overlays.
+        local event = events[data.id] and events[data.id][triggernum]
+        if not event then return result end
         local allStates = setmetatable({}, Private.allstatesMetatable)
         Private.ActivateAuraEnvironment(data.id);
-        RunTriggerFunc(allStates, events[data.id][triggernum], data.id, triggernum, "OPTIONS");
+        RunTriggerFunc(allStates, event, data.id, triggernum, "OPTIONS");
         Private.ActivateAuraEnvironment(nil);
         local count = 0;
         for id, state in pairs(allStates) do
@@ -6037,7 +6044,9 @@ function Private.ExpandCustomVariables(variables)
 end
 
 function Private.GetTsuConditionVariablesExpanded(id, triggernum)
-  if events[id][triggernum] and events[id][triggernum].tsuConditionVariables then
+  -- Avoid activating a deferred aura environment just to ask for its metadata.
+  local event = events[id] and events[id][triggernum]
+  if event and event.tsuConditionVariables then
     Private.ActivateAuraEnvironment(id, nil, nil, nil, true)
     local result = GenericTrigger.GetTsuConditionVariables(id, triggernum)
     Private.ActivateAuraEnvironment(nil)

@@ -403,10 +403,11 @@ function SlashCmdList.WeakAuras(input)
     local first, perFrame = tonumber(args[1]), tonumber(args[2])
     if first and perFrame and first >= 0 and first <= 8 and perFrame >= 1 and perFrame <= 8 then
       paced.first, paced.perFrame = math.floor(first), math.floor(perFrame)
+      paced.fixed = true
     elseif args[1] then
       print("|cff9900ffForeverAuras|r usage: /fa pace <first 0-8> <per frame 1-8>   (the release setting is /fa pace 4 4)")
     end
-    print(("|cff9900ffForeverAuras|r combat-end loading: %d display(s) in the combat-end frame, then %d per frame (until reload)"):format(paced.first, paced.perFrame))
+    print(("|cff9900ffForeverAuras|r combat-end loading: up to %d display(s) in the combat-end frame, then up to %d per frame (until reload)"):format(paced.first, paced.perFrame))
   elseif msg == "statusevents" then
     -- ForeverAuras (1.4.4-dev.1): starts, then stops and prints, the health/flag handler capture.
     if Private.ToggleStatusEventCapture then Private.ToggleStatusEventCapture() end
@@ -634,24 +635,31 @@ function Private.NeverLoadableHere(data)
 end
 function Private.IsDeferredDisplay(id) return Private.deferredDisplays[id] == true end
 function Private.CountDeferredDisplays() local n = 0 for _ in pairs(Private.deferredDisplays) do n = n + 1 end return n end
--- Prepares every deferred display (before the editor opens; nothing to do when none is deferred)
-function Private.PrepareDeferredDisplays()
+-- Prepares the deferred displays (before the editor opens; nothing to do when none is deferred).
+-- With a budget in ms it stops once that is used up, and returns false while some are left.
+function Private.PrepareDeferredDisplays(budget)
   local deferred = Private.deferredDisplays
-  if next(deferred) == nil or not Private.pAddForDeferred then return end
+  -- The client cut the last run short (its time limit for one script run):
+  -- the other displays must not stay paused.
+  if Private.preparingDeferred then
+    paused, Private.preparingDeferred = Private.pausedBeforeDeferred, nil
+  end
+  if next(deferred) == nil or not Private.pAddForDeferred then return true end
   local ids = {}
   for id in pairs(deferred) do ids[#ids + 1] = id end
   table.sort(ids)
-  wipe(deferred)
-  Private.preparingDeferred = true
+  local start = debugprofilestop()
   -- no load scan per display: none of them can load here, and the editor's own pause and resume follow
-  local wasPaused = paused
+  Private.pausedBeforeDeferred, Private.preparingDeferred = paused, true
   paused = true
-  for _, id in ipairs(ids) do
+  for index, id in ipairs(ids) do
+    if budget and index > 1 and debugprofilestop() - start > budget then break end
+    deferred[id] = nil
     local data = Private.db and Private.db.displays[id]
     if data then xpcall(Private.pAddForDeferred, Private.GetErrorHandlerUid(data.uid, "pAdd"), data) end
   end
-  paused = wasPaused
-  Private.preparingDeferred = nil
+  paused, Private.preparingDeferred = Private.pausedBeforeDeferred, nil
+  return next(deferred) == nil
 end
 -- Mapping of events to ids, contains true if a aura should be checked for a certain event
 local loadEvents = {}
@@ -2294,11 +2302,26 @@ Private.pacedLoads = {
   args = nil, scheduled = false, running = false,
 }
 
+-- Explicit /fa pace settings retain the requested fixed budgets.
+function Private.pacedLoads.OverlapsTracker()
+  local paced = Private.pacedLoads
+  return not paced.fixed and paced.first == 4 and paced.perFrame == 4
+    and Private.TrackerPaceReturning and not InCombatLockdown() and Private.TrackerPaceReturning()
+end
+
 function Private.pacedLoads.Run()
   local paced = Private.pacedLoads
   paced.scheduled = false
   local batch, count = {}, 0
-  while count < paced.perFrame and paced.head <= #paced.queue do
+  -- Up to two smaller batches including the initial scan. Each reduced
+  -- callback advances by at least two slots or drains the queue, so this
+  -- leaves at most four more loads queued and costs at most one extra tick.
+  local limit = paced.perFrame
+  if paced.head <= (paced.reducedStart and 1 or 3) and #paced.queue - paced.head >= 3
+    and paced.OverlapsTracker() then
+    limit = 2
+  end
+  while count < limit and paced.head <= #paced.queue do
     local id = paced.queue[paced.head]
     paced.head = paced.head + 1
     -- Dropped from the set when an earlier scan reached it.
@@ -2314,7 +2337,7 @@ function Private.pacedLoads.Run()
   end
   if paced.head > #paced.queue then
     wipe(paced.queue)
-    paced.head = 1
+    paced.head, paced.reducedStart = 1, nil
   end
   if count > 0 then
     local args = paced.args or {n = 0}
@@ -2335,6 +2358,14 @@ end
 function Private.pacedLoads.Applies(event, ...)
   local paced = Private.pacedLoads
   if paced.running or event == nil or paced.events[event] ~= true then return nil end
+  -- A restriction and a combat scan can arrive in either order. Latch
+  -- their common budget before the first admission, even if it admits
+  -- nothing or tracker recovery starts or finishes between the scans.
+  local now = GetTime()
+  if paced.frameAt ~= now then
+    paced.frameAt, paced.frameAccepted = now, 0
+    paced.frameLimit = #paced.queue == 0 and paced.OverlapsTracker() and 2 or paced.first
+  end
   return {n = select("#", ...) + 1, event, ...}
 end
 
@@ -2362,6 +2393,9 @@ function Private.pacedLoads.Defer(id, args)
   -- scan before the queue drained only adds or renews its own.
   paced.Owe(id, args)
   if not paced.queued[id] then
+    -- Later events can replace the queued arguments. The first admission
+    -- determines how many smaller callbacks remain for this queue.
+    if #paced.queue == 0 then paced.reducedStart = paced.frameLimit == 2 and paced.first == 4 end
     paced.queued[id] = true
     paced.queue[#paced.queue + 1] = id
   end
@@ -2441,7 +2475,7 @@ local function CheckLoadConditions(
       -- waiting is left to its batch by any other scan.
       local pacedAway = false
       if shouldBeLoaded and not loaded[id] then
-        if pacing and accepted >= paced.first then
+        if pacing and accepted >= paced.frameLimit then
           pacedAway = true
           deferred = deferred + 1
           paced.Defer(id, pacing)
@@ -2606,10 +2640,7 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
   -- ForeverAuras (1.3.6-dev.16): two paced scans in one frame (the secret
   -- state ending, then combat ending) share one frame budget: the second
   -- starts where the first stopped instead of loading its own first few.
-  if pacing then
-    local paced = Private.pacedLoads
-    if paced.frameAt == GetTime() then accepted = paced.frameAccepted or 0 else paced.frameAt = GetTime() end
-  end
+  if pacing then accepted = Private.pacedLoads.frameAccepted end
   local carried = event and not pacing and not Private.pacedLoads.running and {n = select("#", ...) + 2, event, arg1, ...} or nil
 
   -- Profiling breakdown of a load scan (no cost unless profiling runs).
@@ -2940,7 +2971,8 @@ local function UnloadAll()
     wipe(paced.queue)
     wipe(paced.queued)
     wipe(paced.owed)
-    paced.head = 1
+    paced.frameAt, paced.frameAccepted, paced.frameLimit = nil, nil, nil
+    paced.head, paced.reducedStart = 1, nil
     paced.args = nil
   end
   -- Even though auras are collapsed, their finish animation can be running

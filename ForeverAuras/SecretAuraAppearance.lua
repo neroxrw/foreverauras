@@ -1395,6 +1395,13 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
         end
         if prepare then
           local target, borderWidth, borderHeight = Area(native, data, element.anchor_area)
+          -- Shared tracker buttons have one permanent border layer. Its eight
+          -- slices already anchor to the artwork box. Reuse the border layer
+          -- at the former child's draw level, including on a style retry.
+          if native.memberMarkHolder and index == 2 and visible then
+            if not entry.border then entry.border, entry.borderPieces = frame, {} end
+            frame:SetFrameLevel(button:GetFrameLevel() + index * 3 + 4)
+          end
           StyleBorder(entry, frame, target, borderWidth, borderHeight, element, Display.FlowGroup(data) ~= nil)
           if not visible then entry.border:Hide() end
         end

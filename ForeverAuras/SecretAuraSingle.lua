@@ -1402,10 +1402,20 @@ do
     -- Do not keep retrying a disable for a key that does not exist.
     local ok, exists = pcall(b.host.HasAuraSlot, b.host, key)
     local absent = ok and not issecretvalue(exists) and exists == false
+    gate.parked = nil
     local off = absent or pcall(b.host.SetAuraSlotEnabled, b.host, key, false)
     local free = pcall(gate.origin.ClearAllPoints, gate.origin)
     if off and free then
+      -- A retained slot is reusable. Only retire its pacing exemption after
+      -- the native slot confirms it is off and its marker was detached.
       pendingPark[b] = nil
+      if not absent and not b.reminder and gate.ready and not b.reminderFailed and not gate.restoreFailed then
+        local read, enabled = pcall(b.host.IsAuraSlotEnabled, b.host, key)
+        if read and not issecretvalue(enabled) then
+          if enabled == false then gate.parked = true
+          elseif enabled == true then pendingPark[b] = true end
+        end
+      end
     else
       pendingPark[b] = true
     end
@@ -1434,6 +1444,9 @@ do
     if Restore(m) then
       m.restoreReader, retry[m] = nil, nil
       return true
+    end
+    if b and b.reminderGate then
+      b.reminderGate.parked, b.reminderGate.restoreFailed = nil, true
     end
     retry[m] = true
     pcall(m.clip.Hide, m.clip)
@@ -1483,6 +1496,8 @@ do
   end
 
   local function Attach(b, m, commit)
+    -- Reserve the reader across both prepare and commit.
+    if b.reminderGate then b.reminderGate.parked = nil end
     local host = b.host
     if Locked(host) or Locked(m.container) or Locked(m.clip) or Locked(m.slot) then return end
     local visible, scale, other = host:IsVisible(), host:GetEffectiveScale(), m.slot:GetEffectiveScale()
@@ -1662,6 +1677,8 @@ local function EnsureMissing(single, region, data, trigger, instance)
   end
   local missing = single.missing
   if missing then
+    if missing.rightPair and not Display.ReleaseRightPair(missing.rightPair) then return end
+    missing.rightCell = nil
     if not Display.UnbindFrameReminder(missing, true) then
       Display.NotePendingRelayout(region)
       return
@@ -1839,6 +1856,12 @@ local function EnsureMissing(single, region, data, trigger, instance)
       presencePrepared = true
       if missing.presenceActive then
         mainClip, clipCorner, clipOffset = missing.presence, "BOTTOMRIGHT", -layout.elementWidth
+        if flow.growth == Display.GROWTH.RIGHT and trigger.debuffType == "HELPFUL" and filter == "HELPFUL"
+          and candidates and candidates.includeSpellIDs and next(candidates.includeSpellIDs)
+          and not (data.conditions and next(data.conditions)) and not data.triggers[2] then
+          missing.rightCell = {step=layout.elementWidth-1,tall=layout.elementHeight,filters=candidates,
+            margin=clipMargin,width=width,height=height,start=anchor}
+        end
         if flow.growth == Display.GROWTH.CENTER_HORIZONTAL and trigger.unit == "player"
             and trigger.debuffType == "HELPFUL" and not (data.conditions and data.conditions[1]) then
           missing.centerLayout = layout
@@ -1868,8 +1891,9 @@ local function EnsureMissing(single, region, data, trigger, instance)
         if mainClip or missing.mainClip then Display.NotePendingRelayout(region) end
         return
       end
-      if attempt > 0 and (missing.sharedReminder or missing.centerReader) then return end
+      if attempt > 0 and (missing.sharedReminder or missing.centerReader or missing.rightPair) then return end
       if missing.centerLayout then missing.centerX, missing.centerY = snapX, snapY end
+      if missing.rightCell then missing.rightCell.x,missing.rightCell.y = snapX,snapY end
       clip:ClearAllPoints()
       local oldMain = missing.mainClip
       if mainClip then
@@ -1964,6 +1988,7 @@ end
 local function DisableMissing(single)
   local missing = single.missing
   if not missing or not missing.active or Locked(missing.container) then return end
+  if missing.rightPair and not Display.ReleaseRightPair(missing.rightPair,missing) then return end
   Display.UnbindFrameReminder(missing)
   missing.active = false
   -- (1.2.9) a disabled look's countdown is cancelled: inert at once, detached when the client lets it
@@ -2314,7 +2339,19 @@ local function EnsureConditionGlow(single, instance, region, data, trigger, inde
   slot.enabledApplied = true   -- (dev.92) ConfigureSingle writes the disable once
 end
 
+local function ResetTimerDigits(icon)
+  icon.pendingDigits,icon.inlineDigits=nil,nil
+  if icon.digitLayer then icon.digitLayer:Hide() end
+  if icon.digitAttempt then
+    icon.cooldown:SetHideCountdownNumbers(true)
+    icon.cooldown:SetUseAuraDisplayTime(false)
+    icon.cooldown:SetCountdownFormatter(nil)
+    icon.digitAttempt=nil
+  end
+end
+
 local function EnsureRemaining(single, instance, region, data, trigger, op, x)
+  local iconKey = instance.timeIconKey or SLOT_ICON
   local width, height = Display.Dimensions(data)
   if not (C_StringUtil and C_StringUtil.CreateNumericRuleFormatter and Enum.DurationTextBindingProperty) then return false end
   local lower, upper = Display.RemainingRange(trigger)
@@ -2345,7 +2382,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
   -- like a native button (BuildButton), sized in whole pixels (36 units on a
   -- 1.2 group is 43.2 pixels: 43). The icon fills it. Everything drawn in it
   -- is made and arranged here, in the slot's setup (see EnsureSlot).
-  local icon = EnsureSlot(single, instance, region, SLOT_ICON, trigger, data, function(button, me)
+  local icon = EnsureSlot(single, instance, region, iconKey, trigger, data, function(button, me)
     local px = PixelsPerUnit(button)
     if button.SetRoundLayoutToNearestPixel then pcall(button.SetRoundLayoutToNearestPixel, button, true) end
     button:SetPoint("TOPLEFT", Display.ContentAnchor(region), "TOPLEFT")
@@ -2403,7 +2440,32 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
       end
       return snapX, snapY, placed
     end
+    local shared, markup, serial
+    if instance.timeIconKey then
+      serial = {}
+      me.gateSerial = serial
+      local ok, m, fill = pcall(Display.TimerGateWidth, instance, button, region, data, trigger, width, gateMargin, px)
+      if ok then shared, markup = m, fill end
+      me.inlineWidth = shared
+      if shared then
+        formatter = assert(Display.GateFormatter(lower, upper, markup))
+        gate:Hide()
+        clip:ClearAllPoints()
+      end
+      -- Prepare the digits while this slot is still configurable. They
+      -- remain hidden until both native cooldown operations succeed.
+      ResetTimerDigits(me)
+      local ready,index=pcall(Display.TimerDigits,me,region,data,op,x,width,height,gateMargin,px)
+      if ready and index then me.pendingDigits=index else ResetTimerDigits(me) end
+    end
     local function AnchorGateClip(sx, sy)
+      if shared then
+        -- The row follows the measured text directly. Only this leaf
+        -- clip follows the expanded edge, with the same corner snap.
+        clip:SetPoint("TOPLEFT", button, "TOPLEFT", -gateMargin + sx, gateMargin + sy)
+        clip:SetPoint("CENTER", shared.helper, "BOTTOMRIGHT", shared.offset + sx, shared.pad - boxH/2 + sy)
+        return
+      end
       gate:ClearAllPoints()
       gate:SetJustifyH("LEFT")
       gate:SetPoint("TOPLEFT", button, "TOPLEFT", -gateMargin + sx, gateMargin + sy)
@@ -2414,7 +2476,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
     end
     local snapX, snapY, placed = GateSnap()
     AnchorGateClip(snapX, snapY)
-    gate:Show()
+    if not shared then gate:Show() end
     -- ForeverAuras: shown again after ReleaseSlotDrawing hid it.
     clip:Show()
     -- At login the display has no place yet: snapped again a frame later.
@@ -2424,7 +2486,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
       local tries = 0
       local function Retry()
         tries = tries + 1
-        if not me.used then return end
+        if not me.used or serial and serial ~= me.gateSerial then return end
         local sx, sy, ok = GateSnap()
         if not pcall(AnchorGateClip, sx, sy) then
           -- Noted whatever the build's state by now (a finished probe build
@@ -2495,7 +2557,7 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
   -- The bindings: the only calls a locked slot button still takes.
   pcall(icon.button.ClearDurationText, icon.button)
   -- A refused binding would leave the display empty: report it on the aura.
-  local okIcon, iconErr = pcall(icon.button.SetDurationText, icon.button, icon.gate, {
+  local okIcon, iconErr = pcall(icon.button.SetDurationText, icon.button, icon.inlineWidth and icon.inlineWidth.text or icon.gate, {
     textFormat = {formatString = "{}", components = {{property = Enum.DurationTextBindingProperty.RemainingDuration, formatter = formatter}}},
     textColor = {curve = RemainingGateCurve(), property = Enum.DurationTextBindingProperty.RemainingDuration},
   })
@@ -2503,9 +2565,25 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
     BindFailed(instance, data, "icon", iconErr)
     return false
   end
-  pcall(icon.button.ClearDurationCooldown, icon.button)
+  local cleared, clearResult = pcall(icon.button.ClearDurationCooldown, icon.button)
   if data.cooldown ~= false then
+    if icon.pendingDigits and (not cleared or issecretvalue(clearResult) or clearResult == false) then
+      ResetTimerDigits(icon)
+    end
     local okSwipe, swipeErr = pcall(icon.button.SetDurationCooldown, icon.button, icon.cooldown)
+    if icon.pendingDigits then
+      if okSwipe and not issecretvalue(swipeErr) and swipeErr ~= false then
+        icon.inlineDigits,icon.pendingDigits=icon.pendingDigits,nil
+      else
+        -- Retry once with the old swipe-only setup. A second refusal
+        -- still follows the existing failed-bind recovery.
+        ResetTimerDigits(icon)
+        okSwipe, swipeErr = pcall(icon.button.SetDurationCooldown, icon.button, icon.cooldown)
+      end
+    end
+    if instance.timeIconKey and okSwipe and (issecretvalue(swipeErr) or swipeErr == false) then
+      okSwipe, swipeErr = false, "cooldown binding refused"
+    end
     if not okSwipe then BindFailed(instance, data, "swipe", swipeErr) end
   end
   -- Glows turned on by a "Remaining Time < X" condition: slots of their own.
@@ -2520,8 +2598,8 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
       end
     end
   end
-  instance.container:SetAuraSlotEnabled(SLOT_ICON, true)
-  if single.slots and single.slots[SLOT_ICON] then single.slots[SLOT_ICON].enabledApplied = true end   -- (dev.92)
+  instance.container:SetAuraSlotEnabled(iconKey, true)
+  if single.slots and single.slots[iconKey] then single.slots[iconKey].enabledApplied = true end   -- (dev.92)
   local level = single.iconLevel
   -- The swipe is drawn on the icon's frame above; the separate swipe slot
   -- of earlier versions is left unused, which turns it off.
@@ -2652,6 +2730,8 @@ local function EnsureRemaining(single, instance, region, data, trigger, op, x)
   end
   return true
 end
+
+Display.ConfigureTimeIcon = EnsureRemaining
 
 ---------------------------------------------------------------------------- glow for the last seconds
 -- A glow limited to a remaining-time range. Each list button carries an
@@ -4855,7 +4935,7 @@ function Display.RefreshSingleContent(instance, unit, shown, force)
   end
   for _, key in ipairs(missingFollowerKeys) do
     if missing[key] and missing[key .. "Active"] then
-      local reader = key == "presence" and missing.centerReader
+      local reader = key == "presence" and (missing.centerReader or missing.rightPair)
       local a, r = Display.RequestBoundAuraRefresh(reader and reader.host or missing[key], missing[key .. "BoundUnit"], unit, shown, force)
       accepted, refused = accepted + a, refused + r
     end
@@ -4865,7 +4945,7 @@ end
 
 -- force: the unit behind the token can have changed (RefreshUnits): a shown
 -- container is enabled and refreshed again even when it stayed enabled.
-function Display.RefreshSingle(instance, unit, shown, force)
+function Display.RefreshSingle(instance, unit, shown, force, worldRefresh)
   local single = instance.single
   -- The native setter requests a full rebuild even if the group or slot is
   -- already off. A Missing reminder still reasserts the setting when the
@@ -4890,6 +4970,9 @@ function Display.RefreshSingle(instance, unit, shown, force)
     or missing.sharedReminder and not Display.FrameReminderLive(missing)) then
     if not Display.UnbindFrameReminder(missing, shown and unit and unit == missing.boundUnit) then return false end
   end
+  if missing.rightPair and (not shown or unit ~= "player" or not missing.rightPair.live) then
+    if not Display.ReleaseRightPair(missing.rightPair, not shown and missing or nil) then return false end
+  end
   if missing.centerReader and (not shown or not unit) then
     local ok, parked = pcall(Display.ParkCenterReader, missing.centerReader)
     if not ok or not parked then return false end
@@ -4902,9 +4985,15 @@ function Display.RefreshSingle(instance, unit, shown, force)
     -- member. A pending, changed or failed binding needs the full retry.
     if shown and not force and missing.sharedReminder and missing.boundUnit == unit
       and missing.restoreReader == nil and Display.FrameReminderLive(missing) then
-      if Display.Locked(container) then return false, "member" end
+      if Display.Locked(container) then
+        if Private.hitchCompactCounts then Private.HitchCount("spare access") end
+        return false, "member"
+      end
       if container.faEnabled == false and container.faPending == nil then
-        if Display.Locked(missing.clip) then return false, "member" end
+        if Display.Locked(missing.clip) then
+          if Private.hitchCompactCounts then Private.HitchCount("clip access") end
+          return false, "member"
+        end
         return false, "placement"
       end
     end
@@ -4926,6 +5015,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- A unit change (force) on a container that stays enabled refreshes it in
   -- place: enabling it again makes the client clear and lay it out again.
   -- Erased: the presence container is never enabled; only the clip follows.
+  local newlyBound = shown and missing.rightCell and not missing.presenceBoundUnit
   local independentReader = not missing.erased and not missing.mainClip and not missing.sharedReminder
   local enable = independentReader and container.faEnabled ~= shown
   local refresh = enable or (shown and force and independentReader)
@@ -4939,10 +5029,20 @@ function Display.RefreshSingle(instance, unit, shown, force)
     if missing[key] and missing[key .. "Active"] then
       -- A load batch ends with the row layout. Let it choose the pair
       -- before switching on a second reader that may never be used.
-      if key == "presence" and shown and missing.centerReader and missing.centerReader.live then
+      local pair = missing.centerReader or missing.rightPair
+      if key == "presence" and shown and pair and pair.live then
         if force then
-          local _, refused = Display.RequestBoundAuraRefresh(missing.centerReader.host, missing.presenceBoundUnit, unit, true, true)
-          if refused > 0 then deferred = true end
+          -- Each live right-growing player helper refreshes all its members.
+          -- Share only an accepted request in this world-entry dispatch.
+          -- A new link installs a fresh first side, even on the same host.
+          local link = worldRefresh and pair == missing.rightPair and unit == "player"
+            and missing.presenceBoundUnit == unit and pair.host.faEnabled == true
+            and pair.host.faPending == nil and pair[1]
+          if not link or worldRefresh[pair.host] ~= link then
+            local accepted, refused = Display.RequestBoundAuraRefresh(pair.host, missing.presenceBoundUnit, unit, true, true)
+            if link and accepted > 0 then worldRefresh[pair.host] = link end
+            if refused > 0 then deferred = true end
+          end
         end
       elseif key == "presence" and shown and unit == "player" and missing.centerFilter == "HELPFUL"
         and missing.centerLayout and missing.mainClip == missing.presence and missing.flowShadowActive
@@ -4998,6 +5098,7 @@ function Display.RefreshSingle(instance, unit, shown, force)
   -- The child alpha has its own recovery if this write is refused.
   Display.RefreshSingleStatus(instance)
   if shown and refresh then Private.HitchOp("list refresh asked", container.faOwnerId, container.faRole); container:UpdateAllAuras(); Private.HitchCount("UpdateAllAuras"); Private.HitchOp("list refresh returned", container.faOwnerId, container.faRole) end
+  if newlyBound and missing.presenceBoundUnit == "player" and not deferred then Display.QueueRightPair(instance.data) end
   if shown and missing.reminderCandidates then
     if missing.sharedReminder then
       if force then

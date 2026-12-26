@@ -131,6 +131,57 @@ function Private.EndHitchReaders(counts)
   return finish, aligned
 end
 
+-- One registration snapshot after compact recording has ended. The
+-- client's unit list can be missing or restricted. Neither is proof
+-- of a player subscription. Save only fixed categories. Never keep
+-- identities, arbitrary labels, exact unit tokens or frames.
+local selfRoles = {main="main", measure="measure", presence="presence", missing="missing",
+  ["shared reminders"]="shared", ["shared row"]="shared", ["pet row"]="shared",
+  ["shared grid"]="shared", ["shared group clones"]="shared", ["shared measure"]="shared",
+  ["shared popup"]="shared", ["remaining timers"]="shared", ["paired reminders"]="shared", ["missing strip"]="shared"}
+local function compactStatus(host)
+  if host.IsForbidden and host:IsForbidden() then return "unknown" end
+  if not host.IsEventRegistered then return "unknown" end
+  return registration(host)
+end
+function Private.CompactFlagBindings()
+  local hosts = Private.BlizzardAuraDisplay and Private.BlizzardAuraDisplay.trackedContainers
+  if not hosts then return end
+  local t = {enabled=0,player=0,otherUnits=0,noUnits=0,unknown=0,unregistered=0,
+    self=0,target=0,raid=0,other=0,clones=0,playerRoles={}}
+  for host in pairs(hosts) do
+    local usable, state, _, role = pcall(ownedHostInfo, host)
+    if usable and state == "enabled" then
+      t.enabled = t.enabled + 1
+      local ok, status = pcall(compactStatus, host)
+      if not ok then status = "unknown" end
+      t[status] = t[status] + 1
+      local unit = readerUnit(host)
+      if unit == "player" then
+        local key = selfRoles[role] or "other"
+        local a = t.playerRoles[key]
+        if not a then a = {count=0,confirmed=0,unverified=0}; t.playerRoles[key]=a end
+        a.count = a.count+1
+        if status == "player" then a.confirmed = a.confirmed+1
+        elseif status == "unknown" or status == "noUnits" then a.unverified = a.unverified+1 end
+      end
+      if status == "player" then
+        local key = unit == "player" and "self" or unit == "target" and "target" or unit:match("^raid%d+$") and "raid" or "other"
+        t[key] = t[key]+1
+        if role == "shared group clones" or role == "group clones" then t.clones = t.clones+1 end
+      end
+    end
+  end
+  WeakAuras.prettyPrint(("Player flags at stop | %d/%d enabled lists confirmed (self %d target %d raid %d other %d, including %d group clones) | unspecified %d unknown %d")
+    :format(t.player,t.enabled,t.self,t.target,t.raid,t.other,t.clones,t.noUnits,t.unknown))
+  local function count(key)
+    return t.playerRoles[key] and t.playerRoles[key].count or 0
+  end
+  WeakAuras.prettyPrint(("Enabled on self by role | main %d measure %d presence %d missing %d shared %d other %d")
+    :format(count("main"),count("measure"),count("presence"),count("missing"),count("shared"),count("other")))
+  return t
+end
+
 function Private.PrintHitchReaders(result)
   local start, finish = result.startReaders, result.stopReaders
   if not start or not finish then return end

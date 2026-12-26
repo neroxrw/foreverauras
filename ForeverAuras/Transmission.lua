@@ -654,6 +654,10 @@ local function ImportNow(data, children, target, linkedAuras, sender, callbackFu
     if not WeakAuras.IsOptionsOpen() then
       WeakAuras.OpenOptions()
     end
+    -- The first open of a session takes a few frames (ShowOptions).
+    if Private.OptionsOpening and Private.OptionsOpening(function()
+      Private.OpenUpdate(data, children, target, linkedAuras, sender, callbackFunc)
+    end) then return end
     Private.OpenUpdate(data, children, target, linkedAuras, sender, callbackFunc)
   end
 end

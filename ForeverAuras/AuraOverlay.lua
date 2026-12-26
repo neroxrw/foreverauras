@@ -41,8 +41,10 @@ local AddonName, Private = ...
 local SLOT = "Overlay"
 -- Debuffs need their own slot: a slot has one Blizzard filter.
 local SLOT_HARMFUL = "OverlayHarmful"
--- A map matching no aura, for a slot that currently has nothing to look for.
-local NONE = {[1] = true}
+-- No identity selector until there is an ID to watch. Even a placeholder
+-- spell ID subscribes an enabled slot to player flags and faction changes.
+local EMPTY = {includeDispelTypes = {}}
+local pendingFilters = {}
 local Overlay = {}
 Overlay.__index = Overlay
 
@@ -130,13 +132,47 @@ function Private.RetryAuraOverlayRetirements()
   return waiting
 end
 
-local function SpellIDMap(list)
+local function OverlayFilters(list)
   local map, any = {}, false
   for _, id in ipairs(list or {}) do
     id = tonumber(id)
     if id then map[id], any = true, true end
   end
-  return any and map or NONE
+  if any then return {includeSpellIDs = map} end
+  return EMPTY
+end
+
+-- Only park the empty selector after clearing its previous identity.
+-- Even if parking is unavailable it matches nothing. Never wake the
+-- parked slot until its replacement filter has been accepted.
+local function ApplySelection(overlay, key, filters, created)
+  local host = overlay.container
+  local empty = filters == EMPTY
+  local applied = created or pcall(host.SetAuraSlotCandidateFilters, host, key, filters)
+  if not applied then
+    -- Try to stop an old match on a refused replacement.
+    if host.SetAuraSlotEnabled then
+      overlay[key] = true
+      pcall(host.SetAuraSlotEnabled, host, key, false)
+    end
+  elseif host.SetAuraSlotEnabled and (empty or overlay[key]) then
+    -- A refusal can follow a partial write. Remember to enable again
+    -- even if the previous disable reported an error.
+    overlay[key] = true
+    local ok = pcall(host.SetAuraSlotEnabled, host, key, not empty)
+    if not empty then
+      if ok then overlay[key] = nil else applied = false end
+    end
+  end
+  local pending = pendingFilters[overlay]
+  if not applied and not overlay.released then
+    pending = pending or {}
+    pending[key] = filters
+    pendingFilters[overlay] = pending
+  elseif pending then
+    pending[key] = nil
+    if not next(pending) then pendingFilters[overlay] = nil end
+  end
 end
 
 local function Colour(texture, colour)
@@ -235,6 +271,8 @@ function ForeverAuras.AuraOverlay(parent, options)
     end
   end
   local container = CreateFrame("AuraContainer", nil, parent, "CustomAuraContainerTemplate")
+  -- ForeverAuras: takes its turn when a fight starts or ends (SecretAuraTurns.lua).
+  if Private.BlizzardAuraDisplay.TrackTurns then Private.BlizzardAuraDisplay.TrackTurns(container) end
   container:SetEnabled(false)
   container:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
   container:SetAllPoints(parent)
@@ -243,14 +281,16 @@ function ForeverAuras.AuraOverlay(parent, options)
   container:SetFrameLevel(parent:GetFrameLevel() + (tonumber(options.levelOffset) or 5))
   local overlay = setmetatable({container = container, parent = parent, unit = options.unit or "player",
     filter = options.filter or "HELPFUL", enabled = options.enabled ~= false, options = options}, Overlay)
+  local filters = OverlayFilters(options.spellIDs)
   local ok, err = pcall(container.AddAuraSlot, container, SLOT, overlay.filter, {
-    candidateFilters = {includeSpellIDs = SpellIDMap(options.spellIDs)},
+    candidateFilters = filters,
     initializeFrame = function(button) Build(overlay, button, options) end,
   })
   if not ok then
     container:Hide()
     return nil, "Blizzard refused the aura slot: " .. tostring(err)
   end
+  if filters == EMPTY then ApplySelection(overlay, SLOT, filters, true) end
   if options.debuffSpellIDs and #options.debuffSpellIDs > 0 then
     local added, why = overlay:AddHarmfulSlot(options.debuffSpellIDs)
     if not added then
@@ -271,11 +311,13 @@ function Overlay:AddHarmfulSlot(list)
   local container, options = self.container, self.options
   self.harmful = {owner = self}
   container:SetEnabled(false)
+  local filters = OverlayFilters(list)
   local ok, err = pcall(container.AddAuraSlot, container, SLOT_HARMFUL, "HARMFUL", {
-    candidateFilters = {includeSpellIDs = SpellIDMap(list)},
+    candidateFilters = filters,
     initializeFrame = function(button) Build(self.harmful, button, options) end,
   })
-  if not ok then self.harmful = nil end
+  if not ok then self.harmful = nil
+  elseif filters == EMPTY then ApplySelection(self, SLOT_HARMFUL, filters, true) end
   container:SetEnabled(self.enabled)
   if ok then self:LookForHarmful() end
   return ok, err
@@ -283,10 +325,11 @@ end
 
 function Overlay:SetSpellIDs(list, debuffList)
   if self.released then return end
-  pcall(self.container.SetAuraSlotCandidateFilters, self.container, SLOT, {includeSpellIDs = SpellIDMap(list)})
-  if debuffList and #debuffList > 0 and not self.harmful then self:AddHarmfulSlot(debuffList) end
+  ApplySelection(self, SLOT, OverlayFilters(list))
   if self.harmful then
-    pcall(self.container.SetAuraSlotCandidateFilters, self.container, SLOT_HARMFUL, {includeSpellIDs = SpellIDMap(debuffList)})
+    ApplySelection(self, SLOT_HARMFUL, OverlayFilters(debuffList))
+  elseif debuffList and #debuffList > 0 then
+    self:AddHarmfulSlot(debuffList)
   end
 end
 
@@ -361,6 +404,11 @@ end
 
 function Private.RetryAuraOverlayLooks()
   local waiting = 0
+  for overlay, pending in pairs(pendingFilters) do
+    if pending[SLOT] then ApplySelection(overlay, SLOT, pending[SLOT]) end
+    if pending[SLOT_HARMFUL] then ApplySelection(overlay, SLOT_HARMFUL, pending[SLOT_HARMFUL]) end
+    if pendingFilters[overlay] then waiting = waiting + 1 end
+  end
   for overlay in pairs(pendingLooks) do
     if not ApplyLook(overlay) then waiting = waiting + 1 end
   end
@@ -428,6 +476,7 @@ local RETIREMENT = {"disable", "hide", "clear", "reparent"}
 function Overlay:Release()
   if self.released and not self.pendingSteps then return true end
   self.released = true
+  pendingFilters[self] = nil
   -- A look still owed is dropped with the overlay (1.3.10-dev.2).
   self.look = nil
   pendingLooks[self] = nil

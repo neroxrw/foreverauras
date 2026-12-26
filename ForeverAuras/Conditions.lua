@@ -1580,7 +1580,15 @@ end
 
 local function PropertyName(propertyData, property)
   local display = propertyData and propertyData.display
-  if type(display) == "table" then display = table.concat(display, " ") end
+  -- Subregion labels carry a default-property flag in slot 3. Only the
+  -- group and property names belong in the combat report.
+  if type(display) == "table" then
+    local group, label = display[1], display[2]
+    if type(group) == "string" and group ~= "" then
+      return type(label) == "string" and label ~= "" and (group .. " " .. label) or group
+    end
+    display = label
+  end
   return type(display) == "string" and display ~= "" and display or property
 end
 

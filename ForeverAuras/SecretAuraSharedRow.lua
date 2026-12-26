@@ -21,6 +21,8 @@ local combatLogin
 local wakeRows = setmetatable({}, {__mode = "k"})
 local constructing = 0
 local targetRows, targetEvents = {}, false
+local focusRows, focusEvents = {}, false
+local fixedRows = {target=targetRows, focus=focusRows}
 local petRows, petEvents = {}, false
 local scaleEvents, buildEvents, recoveryEvents = false, false, false
 local Stop, Commit, UpdateEvents, QueueFlow, SyncFlow, QueueResize, FlushResize
@@ -256,7 +258,8 @@ local function RunRepair()
   if row and worldReadyAt and not Restricted() and GetTime() >= math.max(row.repairDue, worldReadyAt) then
     CancelRepair(row)
     if not row.dead and row.complete then
-      local ok, accepted = pcall(Display.RequestBoundAuraRefresh, row.mixed and row.extra[4] or row.container, "player", "player", true, true)
+      local token = row.plan.unitToken or "player"
+      local ok, accepted = pcall(Display.RequestBoundAuraRefresh, row.mixed and row.extra[4] or row.container, token, token, true, true)
       if not ok or accepted ~= 1 then Stop(row, nil, "border refresh refused") end
     end
   end
@@ -364,7 +367,7 @@ Stop = function(row, skip, reason, member, err)
   if row.recovering then recovery.cancel(row.recovering) end
   if row.late then ClearLate(row.late); row.late = nil end
   CancelRepair(row)
-  targetRows[row], petRows[row] = nil, nil
+  targetRows[row], focusRows[row], petRows[row] = nil, nil, nil
   for region, owner in pairs(row.members) do
     ForgetPendingNames(owner)
     if owner.sizes then
@@ -416,10 +419,10 @@ function Display.UpdateSharedTargetFallback(owner)
   end
 end
 
--- The target token can name a different unit without a UNIT_AURA. Match
+-- A target or focus can change without a UNIT_AURA. Match
 -- the ordinary explicit refresh once per reader. Its native ID filters
 -- already register both units' UNIT_FLAGS and UNIT_FACTION events.
-local function TargetVisibility(row)
+local function TokenVisibility(row)
   local exists = Display.SingleUnitExists(Display.GetSavedTrigger(row.plan.members[1]))
   if row.targetExists ~= exists then
     row.viewport:SetAlpha(exists and 1 or 0)
@@ -427,10 +430,17 @@ local function TargetVisibility(row)
   end
 end
 
-local function TargetChanged(row)
-  TargetVisibility(row)
-  local accepted = Display.RequestBoundAuraRefresh(row.container, "target", "target", true, true)
-  assert(accepted == 1, "target refresh refused")
+local function TokenChanged(row, token)
+  TokenVisibility(row)
+  local accepted = Display.RequestBoundAuraRefresh(row.container, token, token, true, true)
+  assert(accepted == 1, "unit refresh refused")
+end
+
+local function RefreshToken(token, event)
+  for row in pairs(fixedRows[token]) do
+    local ok, err = pcall(TokenChanged, row, token)
+    if not ok then Stop(row, nil, event, nil, err) end
+  end
 end
 
 local function ResumeAfterRestrictions()
@@ -459,11 +469,12 @@ local function OnEvent(_, event, unit)
     if event == "UNIT_PET" then return end
   end
   if event == "PLAYER_TARGET_CHANGED" or event == "PLAYER_ENTERING_WORLD" then
-    for row in pairs(targetRows) do
-      local ok, err = pcall(TargetChanged, row)
-      if not ok then Stop(row, nil, event, nil, err) end
-    end
+    RefreshToken("target", event)
     if event == "PLAYER_TARGET_CHANGED" then return end
+  end
+  if event == "PLAYER_FOCUS_CHANGED" or event == "PLAYER_ENTERING_WORLD" then
+    RefreshToken("focus", event)
+    if event == "PLAYER_FOCUS_CHANGED" then return end
   end
   if event == "PLAYER_ENTERING_WORLD" then
     worldReadyAt = GetTime() + settle
@@ -503,10 +514,11 @@ UpdateEvents = function()
   local needBuild = constructing > 0
   local needRecovery = resize.waiting or recovery.waiting or Display.FrameReaderOwed() or next(retiring) ~= nil or next(pendingRankUpdates) ~= nil or firstRepair ~= nil or next(afterCombat) ~= nil
   local needTarget = next(targetRows) ~= nil
+  local needFocus = next(focusRows) ~= nil
   local needPet = next(petRows) ~= nil
-  local needWorld = watchWorld or needTarget or needRecovery or needPet
+  local needWorld = watchWorld or needTarget or needFocus or needRecovery or needPet
   if scaleEvents == needScale and buildEvents == needBuild and recoveryEvents == needRecovery
-    and worldEvents == needWorld and targetEvents == needTarget and petEvents == needPet then return end
+    and worldEvents == needWorld and targetEvents == needTarget and focusEvents == needFocus and petEvents == needPet then return end
   if not events then
     events = CreateFrame("Frame")
     events:SetScript("OnEvent", OnEvent)
@@ -515,6 +527,10 @@ UpdateEvents = function()
     if enabled then events:RegisterEvent(name) else events:UnregisterEvent(name) end
   end
   if petEvents ~= needPet then listen("UNIT_PET", needPet); petEvents = needPet end
+  if focusEvents ~= needFocus then
+    listen("PLAYER_FOCUS_CHANGED", needFocus)
+    focusEvents = needFocus
+  end
   if targetEvents ~= needTarget then
     listen("PLAYER_TARGET_CHANGED", needTarget)
     targetEvents = needTarget
@@ -577,7 +593,7 @@ local function SizeFlow(row, region, data)
   row.centred = row.growth == "CENTER_HORIZONTAL"
   row.corner = row.growth == "LEFT" and "TOPRIGHT" or "TOPLEFT"
   local mixedOnly
-  if row.centred then
+  if row.centred and not row.plan.singleLane then
     -- The stock capped row switches to a fixed rounded left edge once it
     -- overflows. A wrapped native line has the same width both at and above
     -- the cap. Share only if both starts cover the same physical pixels.
@@ -603,7 +619,7 @@ local function SizeFlow(row, region, data)
   row.authoredWidth, row.authoredGap = Display.Dimensions(data), row.group.blizzardFlowSpacing
   row.width, row.height, row.spacing, row.limit, row.px, row.authoredHeight = w, h, spacing, limit, px, height
   local span = w + (limit - 1) * (w + spacing)
-  row.wrapSize = span + (w + spacing) / 2
+  row.wrapSize = not row.plan.singleLane and (span + (w + spacing) / 2) or nil
   if row.plan.petTail then
     -- An authored icon can differ from a whole-pixel button at fractional
     -- scales. Reuse its pool whenever the two art boxes agree. Never
@@ -621,7 +637,15 @@ local function Configure(row, region, data)
   viewport:Hide()
   viewport:EnableMouse(false)
   if viewport.SetRoundLayoutToNearestPixel then viewport:SetRoundLayoutToNearestPixel(false) end
-  viewport:SetClipsChildren(true)
+  if row.plan.singleLane then
+    -- An uncapped row has no overflow window. The anchor below still
+    -- determines the origin and the client packs just the matching slots.
+    viewport:SetClipsChildren(false)
+    viewport:SetSize(1, 1)
+    viewport:SetPoint("CENTER")
+  else
+    viewport:SetClipsChildren(true)
+  end
   -- This public point follows the authored anchor. Moving it after a drag
   -- never requires clearing a reader or a joint bound to a measured list.
   local pivot = CreateFrame("Frame", nil, viewport, "DisableUntrustedLayoutScriptsTemplate")
@@ -636,7 +660,7 @@ local function Configure(row, region, data)
   container.faOwnerId = row.group.id
   if container.SetRoundLayoutToNearestPixel then container:SetRoundLayoutToNearestPixel(false) end
   container:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
-  container:SetUnit("player")
+  container:SetUnit(row.plan.unitToken)
   container:SetFlowLayoutAxis(AnchorUtil.FlowLayoutAxis.Horizontal)
   container:SetFlowLayoutAnchorPoint(row.corner)
   local horizontal = row.growth == "LEFT" and AnchorUtil.FlowDirection.Left or AnchorUtil.FlowDirection.Right
@@ -1040,7 +1064,9 @@ end
 
 local function PositionWindow(row, first, layout, origin, point, x, y)
   assert(not Display.Busy(row.viewport) and not Display.Busy(row.pivot), "row is busy")
-  assert(Display.SharedRowClip(row.viewport, layout, first.region, first.data), "row clip unavailable")
+  if not row.plan.singleLane then
+    assert(Display.SharedRowClip(row.viewport, layout, first.region, first.data), "row clip unavailable")
+  end
   row.pivot:ClearAllPoints()
   row.pivot:SetPoint("TOPLEFT", origin, point, x, y)
   row.anchor, row.anchorPoint, row.anchorX, row.anchorY = origin, point, x, y
@@ -1101,7 +1127,7 @@ Commit = function(row, resume, positioned)
       assert(Display.RefreshSharedTargetFallback(owner), "target fallback visibility refused")
       row.failureMember = nil
     end
-    TargetVisibility(row)
+    TokenVisibility(row)
   end
   row.container:SetEnabled(true)
   row.container:Show()
@@ -1257,6 +1283,11 @@ local function SwitchReader(reader, enable)
 end
 
 local function SetView(row, mixed, enable)
+  local bucket = fixedRows[row.plan.unitToken]
+  if bucket then
+    if enable then TokenVisibility(row) end
+    bucket[row] = enable or nil
+  end
   if mixed then
     for _, reader in ipairs(row.extra) do SwitchReader(reader, enable) end
     petRows[row] = enable or nil
@@ -1295,7 +1326,7 @@ SyncFlow = function(row, resume)
   assert(WeakAuras.GetData(group.id) == group and #group.controlledChildren == #plan.members, "group replaced")
   if resume or row.loadEdited then
     local current = Display.SharedRowPlan(group)
-    assert(current and current.legacy == plan.legacy and current.petTail == plan.petTail
+    assert(current and current.unitToken == plan.unitToken and current.singleLane == plan.singleLane and current.legacy == plan.legacy and current.petTail == plan.petTail
       and current.anchorID == plan.anchorID and current.externalFrameName == plan.externalFrameName
       and Display.FlowGrowthKey(group) == row.growth, "row settings changed")
     if row.checkParents then
@@ -2267,7 +2298,7 @@ do
     -- Save original ownership before muting any member. Stop restores every
     -- taken list on failure, including a write refused part way through.
     local current = Display.SharedRowPlan(group)
-    assert(current and #current.members == #plan.members and current.legacy == plan.legacy
+    assert(current and current.unitToken == plan.unitToken and current.singleLane == plan.singleLane and #current.members == #plan.members and current.legacy == plan.legacy
       and current.petTail == plan.petTail and current.anchorID == plan.anchorID
       and current.externalFrameName == plan.externalFrameName and Display.FlowGrowthKey(group) == row.growth,
       "pending layout changed")
@@ -2984,8 +3015,8 @@ local function Park(row)
   CancelRepair(row)
   row.parked = true
   row.showing = nil
+  targetRows[row], focusRows[row] = nil, nil
   if row.plan.target then
-    targetRows[row] = nil
     if hosts[row.host] == row then row.host.faCheckTargetGridLayout = nil end
     for region in pairs(row.members) do region.faSharedTargetOwner = nil end
   end

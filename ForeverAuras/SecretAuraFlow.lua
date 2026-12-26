@@ -445,6 +445,8 @@ end
 Display.trackedContainers = setmetatable({}, {__mode = "k"})
 local function TrackEnabled(container)
   Display.trackedContainers[container] = true
+  -- ForeverAuras: every list takes its turn when a fight starts or ends (SecretAuraTurns.lua).
+  if Display.TrackTurns then Display.TrackTurns(container) end
   local setEnabled = container.SetEnabled
   container.SetEnabled = function(self, enabled)
     enabled = enabled and true or false
@@ -1666,6 +1668,7 @@ end
 -- Called by Apply before anything is laid out.
 function Display.EnsureFlowStart(region, data)
   local native = region.blizzardAuraDisplay
+  if native.flow and native.flow.rightPair then Display.ReleaseRightPair(native.flow.rightPair) end
   if native.flow and native.flow.centerMember then Display.ReleaseCenterMember(native.flow, true) end
   if not Display.FlowGroup(data) then
     ClearMeasureOutputWarning(data)
@@ -1835,6 +1838,11 @@ function Display.SetFlowEnd(region, data, presence)
     flow.endFrame, flow.endPoint, flow.x, flow.y = flow.remain, g.far, -g.sign[1] * back, -g.sign[2] * back
   elseif showOn == "showOnMissing" and presence then
     flow.endFrame, flow.endPoint, flow.x, flow.y = presence, g.start, 0, 0
+    local p = flow.rightPair
+    if p and p.live then
+      if p.chunk then flow.endFrame=flow.missingEnd
+      else flow.endFrame, flow.x = p.host, p[1].flow == flow and -p[2].cell.step or 0 end
+    end
   -- A gate (Total Duration or Stack Count) keeps the candidates on one spot.
   elseif (showOn == "showOnActive" and not Display.UsesGate(data) or showOn == "showAlways" and Display.ClonesFlowAlways(data)) and native.instances[1] then
     -- Several units are chained one after another; the last one ends the display.
@@ -2195,8 +2203,20 @@ function Display.RefreshFlowMerge(group)
       filters.includeSpellIDs = union
       wanted[host] = {filters = filters, max = limit or math.min(total, 40)}
       for index = 2, #set do
-        local own = CopyTable(Display.RawCandidateFilters(set[index].blizzardAuraDisplay.data))
-        own.includeSpellIDs = {}
+        local native = set[index].blizzardAuraDisplay
+        local data, first = native.data, native.instances and native.instances[1]
+        local own
+        if data.regionType == "icon" and first and #native.instances == 1 and not first.single
+            and not first.slotMain and not first.chained and not first.flowMeasureActive
+            and not Display.FlowGroupOwned(group) and not Display.FlowFrameMode(data) and SingleUnitMember(data) then
+          -- The leader draws the union. Leave this empty list in the layout,
+          -- with no permitted dispel types. An empty spell ID set would still
+          -- subscribe it and its centring helper to identity changes.
+          own = {includeDispelTypes = {}}
+        else
+          own = CopyTable(Display.RawCandidateFilters(data))
+          own.includeSpellIDs = {}
+        end
         wanted[set[index]] = {filters = own, max = 1}
       end
     end
@@ -2211,7 +2231,19 @@ function Display.RefreshFlowMerge(group)
       if signature ~= (old and old.signature) then
         if info then
           info.signature = signature
-          if PushFilters(region, native.data, info.filters, info.max) then merged[region] = info end
+          if PushFilters(region, native.data, info.filters, info.max) then
+            merged[region] = info
+          elseif info.filters.includeDispelTypes and not next(info.filters.includeDispelTypes) then
+            -- A refused write, even on just the centring list, goes back to
+            -- the previous empty selector for both. Keep the wanted signature
+            -- so an unchanged row will not keep trying the refused setting.
+            local fallback = CopyTable(Display.RawCandidateFilters(native.data))
+            fallback.includeSpellIDs = {}
+            if PushFilters(region, native.data, fallback, info.max) then
+              info.filters = fallback
+              merged[region] = info
+            end
+          end
         elseif PushFilters(region, native.data, Display.RawCandidateFilters(native.data), Display.RawMaxAuras(native.data)) then
           merged[region] = nil
         end
@@ -2234,6 +2266,9 @@ end
 function Display.EnsureFlowShadows(region, data)
   local native = region.blizzardAuraDisplay
   local flow = native and native.flow
+  if native and native.instances[1] and native.instances[1].shadowPool then
+    Display.ReleaseShadowPool(native.instances[1].shadowPool)
+  end
   local sh = flow and flow.growth.shadow
   local missing = native and native.instances[1] and native.instances[1].single and native.instances[1].single.missing
   for _, instance in ipairs(native and native.instances or {}) do
@@ -2392,6 +2427,7 @@ local measureCurve
 local function MeasureText(region, instance, key, data, trigger, g, startFrame, length, lower, upper, property)
   local container, store = instance.container, instance.flowRemainSlots
   local entry = store[key]
+  local gate = entry and entry.inlineGate and entry.button
   local fill
   local function setup(button)
     -- Each frame made on its own, so a setup that failed part way is
@@ -2413,8 +2449,10 @@ local function MeasureText(region, instance, key, data, trigger, g, startFrame, 
     -- A plain copy of the text, to measure how wide the fill really renders.
     entry.probe = entry.probe or entry.holder:CreateFontString(nil, "ARTWORK")
     entry.probe:SetAlpha(0)
-    button:ClearAllPoints()
-    Place(button, g.start, startFrame, g.start)
+    if not gate then
+      button:ClearAllPoints()
+      Place(button, g.start, startFrame, g.start)
+    end
     local holder, text = entry.holder, entry.text
     -- One holder unit is one screen pixel where the scale is known; the fill is
     -- the step in whole pixels. Unknown scale: units, as the row's own frames.
@@ -2446,16 +2484,21 @@ local function MeasureText(region, instance, key, data, trigger, g, startFrame, 
     probe:ClearAllPoints()
     probe:SetPoint(g.start, holder, g.start)
     local function Markup(n) return ("|TInterface\\Buttons\\WHITE8X8:%d:%d|t"):format(along and 1 or n, along and n or 1) end
-    local best, bestLength
+    local best, bestLength, smallest, largest
     for n = math.max(1, target - 3), target + 3 do
       probe:SetText(Markup(n))
       local rendered = along and probe:GetStringWidth() or probe:GetStringHeight()
+      if gate and type(rendered) == "number" and not issecretvalue(rendered) and rendered > 0 then
+        smallest = smallest and math.min(rendered,smallest) or rendered
+        largest = largest and math.max(rendered,largest) or rendered
+      end
       if type(rendered) == "number" and not issecretvalue(rendered) and rendered > 0
         and (not best or math.abs(rendered - target) < math.abs(bestLength - target)) then
         best, bestLength = n, rendered
       end
     end
     probe:SetText("")
+    if gate and (not best or largest-smallest < 3 or math.abs(bestLength-target) > 0.6) then return false end
     if not best then best, bestLength = target, target end
     -- Pixels back from the text's end to the next display: one for the empty
     -- text, plus whatever the fill renders over the target.
@@ -2465,6 +2508,10 @@ local function MeasureText(region, instance, key, data, trigger, g, startFrame, 
     if property == "stacks" then text:SetTextColor(0, 0, 0, 0) end
     text:Show()
     return true
+  end
+  if gate then
+    if setup(gate) then return entry, fill end
+    return
   end
   local native = region.blizzardAuraDisplay
   local probeBuild = native and native.probeBuild
@@ -2634,6 +2681,11 @@ function Display.RefreshFlowContent(instance, unit, shown, force)
     accepted, refused = Display.RequestBoundAuraRefresh(instance.flowMeasure, instance.flowMeasureUnit, unit, shown, force)
   end
   if instance.flowShadowActive and instance.flowShadow then
+    local pool = instance.shadowPool
+    if pool and pool.unit == unit then
+      local a, r = Display.RequestBoundAuraRefresh(pool.host, pool.unit, unit, shown, force)
+      return accepted + a, refused + r
+    end
     local a, r = Display.RequestBoundAuraRefresh(instance.flowShadow, instance.flowShadowUnit, unit, shown, force)
     accepted, refused = accepted + a, refused + r
   end
@@ -2663,6 +2715,14 @@ function Display.RefreshFlowShadow(instance, unit, shown, force)
   local ready = true
   if instance.flowMeasureActive and instance.flowMeasure then
     ready = Display.RefreshMeasureContainer(instance, instance.flowMeasure, "flowMeasureUnit", unit, shown, force) ~= false
+  end
+  local pool = instance.shadowPool
+  if pool then
+    if shown and unit == pool.unit and pool.host.faEnabled then
+      if force then Display.RequestBoundAuraRefresh(pool.host, pool.unit, unit, shown, true) end
+      return ready
+    end
+    Display.ReleaseShadowPool(pool, instance)
   end
   local container = instance.flowShadowActive and instance.flowShadow
   if not container then return ready end
@@ -3102,8 +3162,37 @@ function Display.ResolveUnitFrame(unit, frames)
 end
 
 local function UnitAnchor(mode, unit, frames)
+  -- Only a single-child raid repair supplies checkParents. All of its
+  -- per-member setup has finished. Reuse a verified set only while we
+  -- are reading unchanged positions. Any placement ends this fast path.
+  local parents = frames and frames.checkParents
+  if parents and mode == "UNITFRAME" then
+    local frame = parents[unit]
+    if frame and not frame:IsForbidden() then
+      if frames.confirmedParents == nil then
+        frames.confirmedParents = false
+        local first = next(parents)
+        if first and next(parents, first) and frameFinder and type(frameFinder.ForeverAurasConfirmRaidParents) == "function"
+          and WeakAuras.GetUnitFrame == frameFinder.GetUnitFrame and not RestrictedNow() then
+          local ok, matched = pcall(frameFinder.ForeverAurasConfirmRaidParents, parents)
+          frames.confirmedParents = ok and not issecretvalue(matched) and matched == true
+        end
+      end
+      if frames.confirmedParents then
+        if Private.hitchCompactCounts then Private.HitchCount("confirmed raid parent") end
+        parents[unit] = nil
+        return frame
+      end
+    end
+    frames.confirmedParents = false
+  end
   local frame = mode == "UNITFRAME" and Display.ResolveUnitFrame(unit, frames) or (mode == "NAMEPLATE" and NameplateAnchor(unit))
-  if frame and not frame:IsForbidden() then return frame end
+  if frame and not frame:IsForbidden() then
+    if frames and frames.checkParents and frames.checkParents[unit] == frame then
+      frames.checkParents[unit] = nil
+    end
+    return frame
+  end
 end
 
 -- While an event refreshes many displays, each group is re-anchored once at
@@ -3188,11 +3277,13 @@ local function PlaceFlowUnitPoint(group, frames, frame, point, rel, relPoint, x,
     return ok
   end
   if not rel then
+    if frames and frames.checkParents then frames.confirmedParents = false end
     if not pcall(frame.ClearAllPoints, frame) then RetryUnitGroup(group, frames) end
     return false
   end
   local readable, same, extra = pcall(InspectUnitPoint, frame, point, rel, relPoint, x, y)
   if readable and same then return true end
+  if frames and frames.checkParents then frames.confirmedParents = false end
   -- SetPoint replaces a point of the same name. If the client refuses a new
   -- anchor, keep the old one. Remove any other corners only after success.
   if not pcall(frame.SetPoint, frame, point, rel, relPoint, x, y) then
@@ -4646,6 +4737,11 @@ function Display.WatchFlowVisibility(region)
     QueueRechain(self)
   end)
   TimedHookScript(region, "OnHide", function(self)
+    -- A parent hide also hides the timer host. Keep its assigned widths
+    -- during lockdown, when followers may be unable to change anchors.
+    if self.faTimeTailMember and not (self:IsShown() and RestrictedNow()) then
+      Display.LeaveTimeTail(self.faTimeTailMember,self)
+    end
     local group = QueueRechain(self)
     local normal = self.flowNormal
     if normal and normal.active then normal.hiddenGroup = group and not self:IsShown() and group or nil end
@@ -4930,6 +5026,37 @@ local function PlaceLegacyJoin(flow, previous, ox, oy, px, py, group)
     or flow.home or previous.home or not flow.start.SetRoundLayoutToNearestPixel or tonumber(group.blizzardFlowSpacing) ~= 0
     or Display.FlowGroupOwned(group) or WeakAuras.IsOptionsOpen() then
     local placed = OriginalLegacyJoin(flow, previous, ox, oy, px, py)
+    if not placed and not previous.region then
+      local owner = Private.regions[group.id]
+      local pool = owner and owner.region and owner.region.faMeasuredTail
+      if pool and pool.live and pool.fallback and previous.endFrame == pool.host then
+        -- The new final anchor can fail even when registration succeeded.
+        -- Both ends use the same horizontal one-unit correction. Restore
+        -- the original lists and try their already-wired end exactly once.
+        previous.endFrame, previous.endPoint = pool.fallback[1], pool.fallback[2]
+        pool.broken = true
+        Display.ReleaseShadowPool(pool)
+        if not Busy(flow.start) then placed = OriginalLegacyJoin(flow, previous, ox, oy, px, py) end
+      end
+    end
+    -- A rejected join to a paired reminder must revert to its two
+    -- original edges. If the refusal came from the next display, its
+    -- predecessor's start is also still on the shared edge. Both
+    -- reminders have the same offset, so their ordinary join is zero.
+    local pair = not placed and previous.rightPair
+    if pair and pair.chunk and pair.live and not RestrictedNow() then
+      pair.retry=true
+    elseif pair and pair.live and not RestrictedNow() then
+      local left, right = pair[1].flow, pair[2].flow
+      pair.failed = true
+      if Display.ReleaseRightPair(pair) then
+        if previous == right then
+          local ok = OriginalLegacyJoin(right,left,0,0,0,0)
+          right.startPlaced, left.followerPlaced = ok, ok
+        end
+        placed = OriginalLegacyJoin(flow, previous, ox, oy, px, py)
+      end
+    end
     if not placed and flow.centerMember and not Busy(flow.start) then
       placed = OriginalLegacyJoin(flow, previous, ox, oy, px, py)
     end
@@ -5245,9 +5372,1479 @@ local function CenterPair(group, flows, rowFlow)
   return started and done
 end
 
+-- A centered list's second, invisible host measures its length backwards.
+-- A trailing run on the same stream can publish one end. Each native group
+-- keeps its own matching rules, cap and dimensions. With -1 spacing a
+-- matching cell advances (half + 1) - 1. Only the final trailing unit is
+-- removed, also when there are no matches. The normal forward chain and
+-- all artwork remain untouched. No layout size is read from a live host.
+local function CanJoinTail(group)
+  return group.blizzardFlow and group.blizzardFlowGrowth == "CENTER_HORIZONTAL"
+    and not group.blizzardFlowFrames and not group.blizzardFlowUseLimit
+    and not Display.FlowGrid(group) and not Display.FlowGroupOwned(group)
+    and not Display.MergesAcross(group) and not WeakAuras.IsOptionsOpen()
+end
+
+local function TailMember(flow, px)
+  if flow.shadowKind ~= "list" or not flow.shadowStart or not flow.shadowList
+      or flow.shadowList[2] or flow.home or flow.content or flow.startPrewired
+      or not flow.half or flow.half <= 0 then return end
+  local native = flow.region.blizzardAuraDisplay
+  local slot = native and native.instances[1]
+  local data = native and native.data
+  if not slot or not data or native.instances[2] or native.probeHeld or native.groupResultOwned
+      or native.screenMemberMode or slot.chained or slot.slotMain or slot.independent
+      or data.regionType ~= "icon" or not slot.visible or not slot.flowShadowActive
+      or not slot.flowShadowFilters or not slot.flowShadowLayout
+      or not slot.flowShadow or slot.flowShadow ~= flow.shadowList[1]
+      or slot.flowShadow.faPending ~= nil or slot.flowShadow.faStalePoints
+      or not slot.container or not (slot.container.faEnabled or slot.popup and slot.popup.live)
+      or not (slot.shadowPool or slot.flowShadow.faEnabled)
+      or not px or PixelsPerUnit(flow.region) ~= px then return end
+  local t = Display.GetTrigger(data)
+  if not t or not (t.unit == "player" or t.unit == "target" or t.unit == "focus")
+      or Display.UsesUnitEligibility(t) or slot.flowShadowUnit ~= t.unit or slot.boundUnit ~= t.unit
+      or Display.ShowOn(t) ~= "showOnActive" or Display.UsesGate(data)
+      or Display.IsSingle(t, data) or Display.RemainingRange(t)
+      or not (Display.UsesSpellIDs(t) or Display.UsesRankSpellIDs(t)) then return end
+  return slot, t.unit, Display.FilterString(t), Display.MaxAuras(data)
+end
+
+-- Visible groups may use the same forward list only at the end of a row.
+-- Nothing after that suffix can depend on the dormant individual widths.
+-- Its start still follows the preceding owner's real native endpoint.
+-- The backwards measurement remains independent to avoid an anchor cycle.
+function Display.StopPopup(p, retiring)
+  p.live = nil
+  -- A separate, unpositioned parent can mask the entire list even if
+  -- the client refuses a write to a newly restricted aura container.
+  if p.gate and not Busy(p.gate) then pcall(p.gate.Hide, p.gate) end
+  if p.host then
+    local ok, quiet = pcall(Display.QuietAuxiliaryList, p.host, false)
+    p.owed = not ok or not quiet
+    if p.owed and p.group then afterCombat[p.group] = true end
+  end
+  for i = 1, #p do
+    local cell = p[i]
+    local slot = cell.slot
+    if slot and slot.popup == p then
+      slot.popup = nil
+      local native = cell.region and cell.region.blizzardAuraDisplay
+      if slot ~= retiring and slot.visible and slot.boundUnit == "player"
+          and native and native.active and native.instances[1] == slot then
+        local ok, done = pcall(Display.RefreshMeasureContainer, slot, slot.container, "boundUnit", "player", true, false)
+        if not ok and not Busy(slot.container) then
+          ok, done = pcall(Display.RefreshMeasureContainer, slot, slot.container, "boundUnit", "player", true, false)
+        end
+        if not ok or done == false then Display.NotePendingRelayout(cell.region) end
+      end
+    end
+    for _, b in ipairs(cell.buttons) do b.region, b.instance = nil, nil end
+    cell.slot, cell.region, cell.data = nil, nil, nil
+  end
+  p.start, p.lastRefresh = nil, nil
+  if not p.owed then p.group = nil end
+end
+
+local function MakePopupButton(p, cell, button)
+  button:SetPoint("TOPLEFT", p.host, "TOPLEFT")
+  local b = Display.BuildNativeButton(p.host, button, false, nil, true, nil, true)
+  b.region, b.instance = cell.region, cell.slot
+  cell.buttons[#cell.buttons + 1] = b
+  Display.StyleNative(b, cell.data, cell.region)
+end
+
+local function BindPopup(p, index, part)
+  local cell, host = p[index], p.host
+  local region, slot = part.region, part.slot
+  local data = region.blizzardAuraDisplay.data
+  local t = Display.GetTrigger(data)
+  local method, direction = Display.SortOrder(data, t)
+  local width, height = Display.Dimensions(data)
+  local step = width + Display.FlowSpacing(p.group, region, width)
+  local layout = {layoutIndex=index,elementWidth=step+1,elementHeight=height,elementSpacing=-1}
+  local key = "FAPopup"..index
+  if not cell then
+    cell = {region=region, slot=slot, data=data, buttons={}}
+    p[index] = cell
+    host:AddAuraGroup(key,p.filter,{
+      candidateFilters=part.filters,maxFrameCount=part.cap,sortMethod=method,sortDirection=direction,
+      layout=layout,
+      initializeFrame=function(button)
+        if p.failed or not cell.slot then return end
+        if not pcall(MakePopupButton,p,cell,button) then
+          p.failed = true
+          -- A late batch belongs to a native assignment in progress.
+          -- Finish that pass before retiring the list.
+          if p.live then C_Timer.After(0,function()
+            if p.live and p.failed then Display.StopPopup(p) end
+          end) end
+        end
+      end,
+    })
+    assert(not p.failed and #cell.buttons >= math.min(part.cap,10))
+  else
+    cell.region, cell.slot, cell.data = region, slot, data
+    host:SetAuraGroupFilterString(key,p.filter)
+    host:SetAuraGroupCandidateFilters(key,part.filters)
+    host:SetAuraGroupSortMethod(key,method,direction)
+    host:SetAuraGroupMaxFrameCount(key,part.cap)
+    host:SetAuraGroupLayout(key,layout)
+    for _, b in ipairs(cell.buttons) do
+      b.region, b.instance = region, slot
+      Display.StyleNative(b, data, region)
+    end
+    if cell.parked then host:SetAuraGroupEnabled(key,true); cell.parked=nil end
+  end
+end
+
+local function PopupTail(pool, anchor)
+  local p = pool.popup
+  local count, group = pool.count, pool.group
+  if p and p.live then
+    local first = pool[count].region.blizzardAuraDisplay
+    if p.start == first.flow.start and p.host.faEnabled and not p.failed then return end
+    Display.StopPopup(p)
+  end
+  -- Keep the optional extra artwork bounded on load. Larger runs keep
+  -- their shared measurement and individual live lists.
+  if pool.unit ~= "player" or count < 2 or count > 4 or p and p.failed
+      or group.sharedFrameLevel or (tonumber(group.blizzardFlowSpacing) or 2) < 0
+      or RestrictedNow() or WeakAuras.IsOptionsOpen() then return end
+  local first = pool[count].region.blizzardAuraDisplay
+  local start = first.flow.start
+  local px = Display.CarrierPixelScale(anchor)
+  if not px or Busy(start) or Busy(anchor) then return end
+  for i=1,count do
+    local part = pool[i]
+    local slot, region = part.slot, part.region
+    local native, c = region.blizzardAuraDisplay, slot.container
+    local data = native.data
+    local flow = native.flow
+    if not slot.applied or not slot.visible or not c.faEnabled or c.faPending ~= nil
+        or not flow.startPlaced or slot.previewMuted or slot.retainedMuted or slot.popup
+        or Busy(c) or not c.faPlace or c.faPlace[1] ~= "TOPLEFT" or c.faPlace[2] ~= flow.start
+        or Display.FlashLength(data) > 0 or not Display.PopupPlain(data, first.data)
+        or not part.filters.includeSpellIDs or not next(part.filters.includeSpellIDs) then return end
+  end
+  if not p then
+    p = {}
+    pool.popup = p
+    local gate = CreateFrame("Frame", nil, anchor, "DisableUntrustedLayoutScriptsTemplate")
+    p.gate = gate
+    gate:Hide()
+    gate:EnableMouse(false)
+    gate:SetSize(1,1)
+    gate:SetPoint("TOPLEFT",anchor,"TOPLEFT")
+    local host, supported=Display.CreateAuraContainer(gate,group,true,"shared popup")
+    p.host=host
+    host:SetEnabled(false)
+    assert(supported)
+    host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+    host:SetFlowLayoutAxis(AnchorUtil.FlowLayoutAxis.Horizontal)
+    host:SetFlowLayoutAnchorPoint("TOPLEFT")
+    host:SetFlowLayoutGrowthDirection(AnchorUtil.FlowDirection.Right,AnchorUtil.FlowDirection.Down)
+    host:SetUnit("player")
+  end
+  local host=p.host
+  if Busy(host) or Busy(p.gate) or p.owed or host.faEnabled ~= false then return end
+  p.group, p.filter, p.start = group, pool.filter, start
+  assert(Repoint(host,"TOPLEFT",start,"TOPLEFT"))
+  for i=1,count do BindPopup(p,i,pool[count-i+1]) end
+  for i=count+1,#p do
+    if not p[i].parked then host:SetAuraGroupEnabled("FAPopup"..i, false); p[i].parked=true end
+  end
+  host:Show()
+  host:SetEnabled(true)
+  host:UpdateAllAuras()
+  assert(not p.failed)
+  -- All groups and artwork are ready. If anything below is refused,
+  -- StopPopup restores every original list whose handoff was started.
+  for i=1,count do
+    local slot=p[i].slot
+    slot.popup=p
+    slot.container:SetEnabled(false)
+    slot.container:Hide()
+  end
+  p.live = true
+  p.gate:Show()
+  assert(not p.failed)
+end
+
+
+function Display.ReleaseShadowPool(pool, retiring)
+  if pool.popup and pool.popup.live then Display.StopPopup(pool.popup, retiring) end
+  pool.live, pool.fallback = nil, nil
+  local host = pool.host
+  pool.owed = host and (host.faEnabled ~= false or host.faPending ~= nil)
+    and (Busy(host) or not pcall(host.SetEnabled, host, false))
+  if pool.owed then afterCombat[pool.group] = true else pool.group, pool.start = nil, nil end
+  for i = 1, #pool do
+    local part = pool[i]
+    local slot = part.slot
+    part.slot = nil
+    if slot then
+      slot.shadowPool = nil
+      if slot ~= retiring and slot.visible and slot.flowShadowActive and slot.container.faEnabled then
+        local ok, done = pcall(Display.RefreshMeasureContainer, slot, slot.flowShadow,
+          "flowShadowUnit", slot.boundUnit, true, false)
+        if not ok or done == false then Display.NotePendingRelayout(part.region) end
+      end
+      part.region = nil
+    end
+  end
+end
+
+local function BindTailGroup(pool, index, slot, cap)
+  local part, host = pool[index], pool.host
+  local filters, layout = slot.flowShadowFilters, slot.flowShadowLayout
+  local key = "FAHalf"..index
+  if not part then
+    host:AddAuraGroup(key, pool.filter, {candidateFilters=filters, layout=layout,
+      maxFrameCount=cap, initializeFrame=PairButton})
+    pool[index] = {filters=filters, layout=layout, cap=cap}
+  else
+    if part.filter ~= pool.filter then
+      host:SetAuraGroupFilterString(key, pool.filter)
+    end
+    if not SameMeasureSettings(filters, part.filters) then
+      host:SetAuraGroupCandidateFilters(key, filters)
+      part.filters = filters
+    end
+    if not SameMeasureSettings(layout, part.layout) then
+      host:SetAuraGroupLayout(key, layout)
+      part.layout = layout
+    end
+    if cap ~= part.cap then host:SetAuraGroupMaxFrameCount(key,cap); part.cap = cap end
+    if part.parked then host:SetAuraGroupEnabled(key,true); part.parked = nil end
+  end
+  pool[index].filter, pool[index].layout, pool[index].filters = pool.filter, layout, filters
+end
+
+local function MeasuredTail(anchor, group, flows)
+  local pool = anchor.faMeasuredTail
+  local px = PixelsPerUnit(anchor)
+  local count, unit, filter = 0
+  local keep = pool and pool.live and pool.host.faEnabled
+  -- AddAuraGroup preallocates ten native frames. Bound initial allocation
+  -- to eight such batches even when a long custom row loads in one pass.
+  -- Earlier members keep their original chain into the measured suffix.
+  for j = #flows, math.max(1, #flows - 7), -1 do
+    local slot, token, stream, cap = TailMember(flows[j], px)
+    if not slot or unit and (token ~= unit or filter ~= stream) then break end
+    unit, filter, count = token, stream, count + 1
+    if keep then
+      local part = pool[count]
+      keep = part and part.slot == slot and part.cap == cap and pool.unit == unit
+        and part.filter == filter and part.filters == slot.flowShadowFilters and part.layout == slot.flowShadowLayout
+        and not slot.flowShadow.faEnabled
+    end
+  end
+  local first = #flows - count + 1
+  local start = count > 0 and flows[first].shadowStart
+  if keep and count == pool.count and start == pool.start then return {pool.host, "TOPLEFT", 1, 0} end
+  if pool and (pool.live or pool.owed) then Display.ReleaseShadowPool(pool) end
+  if count < 2 or pool and (pool.broken or pool.owed) then return end
+  if RestrictedNow() then afterCombat[group] = true; return end
+  for j=first,#flows do
+    local slot = TailMember(flows[j], px)
+    if not slot or slot.shadowPool or Busy(slot.flowShadow) then return end
+  end
+  if not pool then
+    pool = {group=group}
+    anchor.faMeasuredTail = pool
+  end
+  -- A refused registration may have partially installed a group.
+  -- Don't reuse an uncertain host. Each row has at most one extra host.
+  pool.group, pool.broken = group, true
+  if not pool.host then
+    local host, supported = Display.CreateAuraContainer(anchor, group, true, "shared measure")
+    pool.host = host
+    host:SetEnabled(false)
+    if not supported then return end
+    host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+    host:SetFlowLayoutAxis(AnchorUtil.FlowLayoutAxis.Horizontal)
+    host:SetFlowLayoutAnchorPoint("TOPRIGHT")
+    host:SetFlowLayoutGrowthDirection(AnchorUtil.FlowDirection.Left,AnchorUtil.FlowDirection.Down)
+  end
+  local host = pool.host
+  if Busy(host) or not Repoint(host, "TOPRIGHT", start, "TOPRIGHT") then return end
+  if unit ~= pool.unit then host:SetUnit(unit) end
+  pool.unit, pool.filter, pool.start, pool.count = unit, filter, start, count
+  for j = 1,count do
+    local slot, _, _, cap = TailMember(flows[#flows-j+1], px)
+    BindTailGroup(pool, j, slot, cap)
+  end
+  for j=count+1,#pool do
+    if not pool[j].parked then host:SetAuraGroupEnabled("FAHalf"..j,false); pool[j].parked = true end
+  end
+  host:Show()
+  host:SetEnabled(true)
+  host:UpdateAllAuras()
+  for j=1,count do
+    local flow = flows[#flows-j+1]
+    local slot = flow.region.blizzardAuraDisplay.instances[1]
+    pool[j].slot, pool[j].region, slot.shadowPool = slot, flow.region, pool
+    slot.flowShadow:SetEnabled(false)
+  end
+  pool.live, pool.broken = true, nil
+  return {host, "TOPLEFT", 1, 0}
+end
+
+
+-- Adjacent right-growing Missing reminders. Each candidate group still
+-- owns one result. Its step is the authored cell width plus spacing.
+-- A common trailing pixel, removed between groups, makes the host's left
+-- edge the exact end of both cells for all four presence combinations.
+-- When B is absent it starts one step before that edge. When B is present
+-- its sample must be clipped regardless of A, whose height closes A alone.
+do
+  -- FinishApply chains a live spell-list edit before binding its player.
+  -- Use the existing group queue once after that first binding finishes.
+  function Display.QueueRightPair(data)
+    local group = Display.FlowGroup(data)
+    if not group or queued[group] or WeakAuras.IsOptionsOpen() then return end
+    if not next(queued) then C_Timer.After(0, FlushQueued) end
+    queued[group] = true
+  end
+
+  local function Part(flow)
+    if not flow or flow.home or flow.content or flow.startPrewired or flow.growth ~= GROWTH.RIGHT then return end
+    local d = flow.region.blizzardAuraDisplay
+    local i = d and d.active and d.instances and d.instances[1]
+    local m = i and i.single and i.single.missing
+    local a = m and m.rightCell
+    if a and m.active and m.presenceActive and m.presence and m.mainClip == m.presence
+        and not m.presence.faStalePoints and not m.presence.faPending and m.presenceBoundUnit == "player"
+        and not d.instances[2] and i.visible and i.applied and not i.previewMuted and not i.retainedMuted
+        and i.boundUnit == "player" and not d.screenMemberMode and not d.groupResultOwned
+        and a.start == flow.start and a.step > 0 and a.x and not flow.remain and not flow.shadowStart
+        and not m.erased and not m.slot and not m.restoreReader then
+      return m
+    end
+  end
+
+  -- Cover B with its own group assignment. Each supplied native button
+  -- contributes either an empty string or a wide clip displacement, even
+  -- at zero applications. No particular pool index has to win. Nothing
+  -- reads the text. No marker determines positions of subsequent cells.
+  local function AddMarker(p, button)
+    PairButton(button)
+    local text = button:CreateFontString(nil, "BACKGROUND")
+    assert(text:SetFont(STANDARD_TEXT_FONT, p.fontSize, ""))
+    text:SetWordWrap(false)
+    text:SetWidth(0)
+    text:SetJustifyH("LEFT")
+    text:SetAlpha(0)
+    text:SetPoint("LEFT", p.last or p.host, p.last and "RIGHT" or "TOPLEFT")
+    text:Show()
+    button:SetApplicationCount(text, {formatter=p.formatter})
+    p.last = text
+    p.tip:SetPoint("TOPLEFT", text, "RIGHT")
+  end
+
+  local function Bind(p, key, cell, first)
+    local host = p.host
+    local layout = {elementWidth=cell.step+1, elementHeight=first and cell.tall or 1,
+      elementSpacing=-1, groupSpacing=0}
+    if p[key] then
+      if not SameMeasureSettings(p[key],cell.filters) then
+        host:SetAuraGroupCandidateFilters(key, cell.filters)
+      end
+      host:SetAuraGroupLayout(key,layout)
+    else
+      host:AddAuraGroup(key, "HELPFUL", {
+        maxFrameCount=1, candidateFilters=cell.filters, layout=layout,
+        initializeFrame=first and PairButton or function(button)
+          if not pcall(AddMarker,p,button) then p.failed = true end
+        end,
+      })
+    end
+    p[key] = cell.filters
+  end
+
+  local function Unlink(p, side, retiring)
+    local flow, m = side.flow, side.m
+    local cell = side.cell
+    if Busy(m.clip) then return false end
+    m.clip:SetPoint("TOPLEFT", m.presence, "BOTTOMRIGHT", -1-cell.step-cell.margin+cell.x, 1+cell.margin+cell.y)
+    side.unlinkStarted = true
+    m.clip:SetPoint("BOTTOMRIGHT", cell.start, "TOPRIGHT", cell.margin+cell.x, -cell.height-cell.margin+cell.y)
+    if m ~= retiring and m.active and flow.region:IsShown() then
+      if Busy(m.presence) or not Display.ResumeCenterPresence(m) then return false end
+      if side.hidden then m.clip:Show() end
+    end
+    if flow.endFrame == p.host or p.chunk and flow.endFrame==flow.missingEnd then
+      flow.endFrame, flow.x = m.presence, 0
+    end
+    flow.missingEnd=nil
+    flow.rightPair, m.rightPair = nil,nil
+    return true
+  end
+
+  -- Only the extra, invisible slots belong to the Missing strip. Keep
+  -- the countdown, artwork and timer spacing alive across its edits.
+  local function clearMarkers(t)
+    local host = t.host
+    for j=t.markerCount or 0,1,-1 do
+      local key = "FAMissing"..j
+      -- An add can fail before registration or after creating a frame.
+      -- Never inspect assignments or text to distinguish those outcomes.
+      local registered=t.markers[j].added or host:GetAuraSlotFrame(key)
+      if issecretvalue(registered) or registered==false then error("Uncertain marker registration") end
+      if registered then host:SetAuraSlotEnabled(key,false) end
+      t.markerCount=j-1
+    end
+  end
+  function Display.ClearTimerMarkers(t)
+    if pcall(clearMarkers,t) or pcall(clearMarkers,t) then
+      t.owedStrip=nil
+      return true
+    end
+    t.owedStrip=true
+    if t.group then afterCombat[t.group]=true end
+    return false
+  end
+  local function detachTimers(p)
+    local t = p.timer
+    p.host,p.reserve = p.solo,p.soloSlots
+    p.solo,p.soloSlots,p.timer,t.borrower = nil,nil,nil,nil
+    Display.ClearTimerMarkers(t)
+    if not t.live then
+      if not pcall(t.host.SetEnabled,t.host,false) then
+        if not pcall(t.host.SetEnabled,t.host,false) then t.failed=true end
+      end
+    end
+    return true
+  end
+
+  -- If a clip temporarily cannot move, let it keep receiving assignments
+  -- until the normal placement retry succeeds. The markers have zero alpha
+  -- already. Never reuse a timer host held back by a blocked restoration.
+  function Display.DropStripBeforeTimers(t)
+    local p=t.borrower
+    local driver=p[1] and p[1].flow.region.blizzardAuraDisplay
+    if Display.ReleaseRightPair(p) then
+      if driver and driver.data and not RestrictedNow() then Display.QueueRightPair(driver.data) end
+      return false
+    end
+    afterCombat[t.group]=true
+    return pcall(t.host.SetAlpha,t.host,0) or pcall(t.host.SetAlpha,t.host,0)
+  end
+
+  function Display.ReleaseRightPair(p, retiring)
+    if not p then return true end
+    local wasLive = p.live
+    p.live = nil
+    local done = true
+    for index = 1, p.chunk or 2 do
+      local side = p[index]
+      if side then
+        local ok, freed = pcall(Unlink,p,side,retiring)
+        if not ok then ok, freed = pcall(Unlink,p,side,retiring) end
+        if ok and freed then
+          p[index] = nil
+        else
+          done = false
+          local m = side.m
+          -- The first anchor was refused before any clip moved. Keep
+          -- the still-valid native markers until the normal retry. A
+          -- partially moved clip must take the hidden recovery path.
+          if wasLive and index == 1 and not side.unlinkStarted and RestrictedNow()
+            and p.host.faEnabled and p.host.faPending == nil then
+            p.live = true
+            Display.NotePendingRelayout(side.flow.region)
+            return false
+          end
+          if not Busy(m.clip) and pcall(m.clip.Hide,m.clip) then side.hidden = true end
+          Display.NotePendingRelayout(side.flow.region)
+        end
+      end
+    end
+    if not done then return false end
+    if p.timer then return detachTimers(p) end
+    if p.host and p.host.faEnabled ~= false and not pcall(p.host.SetEnabled,p.host,false) then
+      if not pcall(p.host.SetEnabled,p.host,false) then p.failed = true end
+    end
+    return true
+  end
+
+  local function Join(p,left,right,a,b)
+    local x,y = a.rightCell,b.rightCell
+    local host = p.host
+    if not host then
+      local region = left.region
+      p.building = true
+      local supported
+      host, supported = Display.CreateAuraContainer(region,region.blizzardAuraDisplay.data,true,"paired reminders")
+      host:SetEnabled(false)
+      assert(supported and not Busy(host))
+      p.host = host
+      host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+      host:SetUnit("player")
+      p.tip = PairMarker(region)
+      p.tip:SetSize(1,1)
+      local size, fill = Display.GateFill(384,384)
+      p.fontSize = size
+      p.formatter = assert(Display.GateFormatter(0,nil,fill))
+    end
+    if Busy(host) then return end
+    Bind(p,"FAFirst",x,true)
+    Bind(p,"FASecond",y,false)
+    assert(not p.failed and p.last)
+    local span = 1+x.step+y.step
+    host:SetPoint("TOPRIGHT",left.start,"TOPLEFT",span,0)
+    p.building = nil
+    p[1],p[2] = {flow=left,m=a,cell=x},{flow=right,m=b,cell=y}
+    a.rightPair,b.rightPair,left.rightPair,right.rightPair = p,p,p,p
+    host:SetEnabled(true)
+    assert(host.faEnabled and host.faPending==nil)
+    host:UpdateAllAuras()
+    a.clip:SetPoint("TOPLEFT",host,"BOTTOMRIGHT",-span-x.margin+x.x,1+x.margin+x.y)
+    b.clip:SetPoint("TOPLEFT",p.tip,"TOPLEFT",-y.step-y.margin+y.x,y.margin+y.y)
+    b.clip:SetPoint("BOTTOMRIGHT",p.tip,"TOPLEFT",-y.step+y.width+y.margin+y.x,-y.height-y.margin+y.y)
+    a.presence:SetEnabled(false)
+    b.presence:SetEnabled(false)
+    left.endFrame,left.x,right.endFrame,right.x = host,-y.step,host,0
+    p.live = true
+  end
+
+
+  -- A strip of Missing helpers. An assigned slot writes one invisible
+  -- texture (including at zero stacks). Its left edge backs up one step
+  -- and its bottom edge moves the sample clip below the sample. A cleared
+  -- slot contributes neither. No addon code reads these assigned labels.
+  -- Establish both offsets on a detached, public copy. Refuse uncertain
+  -- widths instead of accumulating rounding errors through a long row.
+  local test
+  local function mark(parent)
+    local t=parent:CreateFontString(nil,"BACKGROUND")
+    assert(t:SetFont(STANDARD_TEXT_FONT,60,""))
+    t:SetWordWrap(false)
+    t:SetWidth(0)
+    t:SetJustifyH("RIGHT")
+    t:SetAlpha(0)
+    t:SetPoint("TOPRIGHT",parent,"TOPRIGHT")
+    return t
+  end
+
+  local function measure(step,tall,px)
+    local n=math.floor(step*px*5+.5)
+    if n<32 or n>1910 or tall*px>390 then return end
+    if not test then
+      local h=PairMarker(UIParent)
+      h:SetSize(1,1)
+      h:SetAlpha(0)
+      h:SetPoint("TOPRIGHT",UIParent,"TOPRIGHT")
+      local text=mark(h)
+      local ruler=PairMarker(h)
+      ruler:SetPoint("TOPLEFT",text,"TOPLEFT",-8,8)
+      ruler:SetPoint("BOTTOMRIGHT",text,"BOTTOMRIGHT",8,-8)
+      test={h=h,t=text,r=ruler}
+    end
+    local upx=PixelsPerUnit(UIParent)
+    local unit=1/5
+    test.h:SetScale(unit/upx)
+    if math.abs(PixelsPerUnit(test.h)-unit)>.000001 then return end
+    local function span(k)
+      local fill=k and ("|TInterface\\Buttons\\WHITE8X8:2040:%d|t"):format(k) or ""
+      test.t:SetText(fill)
+      local w,h=test.r:GetWidth(),test.r:GetHeight()
+      assert(not issecretvalue(w) and not issecretvalue(h) and w>=15.999 and h>=15.999 and w<2300 and h<2500)
+      return w-16,h-16,fill
+    end
+    local a,b=span()
+    local w=span(n)
+    if w-a<=0 or a>30 or b>300 then return end
+    local best,residual
+    local center=math.floor(n*n/(w-a)+.5)
+    for k=math.max(8,center-3),math.min(2030,center+3) do
+      local err=math.abs(span(k)-a-5*step*px)
+      if not best or err<residual then best,residual=k,err end
+    end
+    if not best then return end
+    -- One bounded correction for font scaling on fractional UI scales.
+    -- Validate the *result* below, with independent samples. Never fit
+    -- or query an assigned text or an anchor downstream of a reader.
+    if residual>.02 then
+      local correction=step*px/(span(best)-a)
+      if math.abs(correction/unit-1)>.02 then return end
+      unit=correction
+      test.h:SetScale(unit/upx)
+      if math.abs(PixelsPerUnit(test.h)-unit)>.000001 then return end
+      a,b=span()
+    end
+    local prev=span(best-5)
+    local full,high,fill=span(best)
+    local nextWidth=span(best+5)
+    local again,repeatHeight=span(best)
+    local zero,blankHeight=span()
+    -- The eight positions together may drift by at most .16 pixels.
+    if math.abs((full-a)*unit-step*px)>.02 or (high-b)*unit<tall*px+4 or math.abs(full-prev-5)>2 or math.abs(nextWidth-full-5)>2
+      or math.abs(again-full)>.01 or math.abs(repeatHeight-high)>.01
+      or math.abs(zero-a)>.01 or math.abs(blankHeight-b)>.01 then return end
+    return {x=a*unit/px,y=b*unit/px,scale=unit/px,formatter=assert(Display.GateFormatter(0,nil,fill))}
+  end
+
+  local function addStripSlot(p,j,side,format)
+    local host=p.host
+    local slot=p.reserve[j]
+    local key="FAMissing"..j
+    if not slot then
+      slot={}
+      p.reserve[j]=slot
+      host:AddAuraSlot(key,"HELPFUL",{candidateFilters=side.cell.filters,initializeFrame=function(button)
+        PairButton(button)
+        local h=PairMarker(button)
+        h:SetSize(1,1)
+        h:SetAlpha(0)
+        slot.text=mark(h)
+        button:SetApplicationCount(slot.text,{formatter=format.formatter})
+        slot.button,slot.h=button,h
+      end})
+      assert(slot.h)
+      slot.added=true
+    else
+      host:SetAuraSlotCandidateFilters(key,side.cell.filters)
+      slot.button:SetApplicationCount(slot.text,{formatter=format.formatter})
+    end
+    local cell=side.cell
+    slot.h:SetScale(format.scale)
+    -- Stage every slot on the common origin. Only bind to individual
+    -- starts once all old predecessor links have been replaced, so slot
+    -- reuse across a reorder cannot temporarily point back to itself.
+    slot.h:SetPoint("TOPRIGHT",host,"TOPRIGHT",0,0)
+    side.shift=(cell.step+format.x)/format.scale
+    host:SetAuraSlotEnabled(key,true)
+    side.slot=slot
+  end
+
+  local function linkStrip(p,parent,sides,px,format)
+    local host=p.host
+    if not host then
+      local ok
+      host,ok=Display.CreateAuraContainer(parent,sides[1].flow.region.blizzardAuraDisplay.data,true,"missing strip")
+      p.host=host
+      host:SetEnabled(false)
+      assert(ok and not Busy(host))
+      host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+      host:SetUnit("player")
+      host:SetPoint("TOPLEFT",parent,"TOPLEFT")
+    end
+    assert(host.faEnabled==false and not Busy(host) and PixelsPerUnit(host)==px)
+    for j,side in ipairs(sides) do addStripSlot(p,j,side,format) end
+    for j=#sides+1,#p.reserve do host:SetAuraSlotEnabled("FAMissing"..j,false) end
+    p.chunk,p.px,p.retry,p.format=#sides,px,nil,format
+    for j,s in ipairs(sides) do
+      p[j]=s
+      s.flow.rightPair,s.m.rightPair=p,p
+    end
+    host:SetEnabled(true)
+    assert(host.faEnabled and host.faPending==nil)
+    for j,s in ipairs(sides) do
+      local a,t,m=s.cell,s.slot.text,s.m
+      local x,y=a.x-a.step-format.x,a.y+format.y
+      m.clip:SetPoint("TOPLEFT",t,"BOTTOMRIGHT",x-a.margin,y+a.margin)
+      m.clip:SetPoint("BOTTOMRIGHT",t,"BOTTOMRIGHT",x+a.width+a.margin,y-a.height-a.margin)
+      m.presence:SetEnabled(false)
+      assert(m.presence.faEnabled==false)
+      s.flow.endFrame,s.flow.x,s.flow.missingEnd=t,0,t
+    end
+    p.live,p.pendingStrip=true,true
+  end
+
+  local function strip(group,flows,ok,anchor)
+    if not anchor then return end
+    local p=anchor.faMissingStrip
+    local n=0
+    if ok then
+      for j=1,math.min(8,#flows) do
+        if not Part(flows[j]) then break end
+        n=j
+      end
+    end
+    if p and not p.live and p.chunk then
+      for j=1,p.chunk do
+        if p[j] then
+          if RestrictedNow() then afterCombat[group]=true;return end
+          if not Display.ReleaseRightPair(p) then return end
+          break
+        end
+      end
+    end
+    if p and p.live then
+      local same=n==p.chunk and p.host.faEnabled and not p.host.faPending
+      if same then
+        for j=1,n do
+          local s=p[j]
+          if flows[j]~=s.flow or s.flow.rightPair~=p or s.flow.endFrame~=s.slot.text
+            or s.m.rightCell~=s.cell or s.flow.start~=s.cell.start or s.m.presence.faEnabled
+            or not RestrictedNow() and (PixelsPerUnit(s.flow.region)~=p.px or PixelsPerUnit(anchor)~=p.px) then
+            same=false;break
+          end
+        end
+      end
+      if same then return p end
+      if not Display.ReleaseRightPair(p) then afterCombat[group]=true;return end
+    end
+    if n<3 or p and (p.failed or p[1]) then return end
+    if RestrictedNow() then afterCombat[group]=true;return end
+    local px=PixelsPerUnit(anchor)
+    if not px or Busy(anchor) then return end
+    local sides={}
+    local step,tall=nil,0
+    for j=1,n do
+      local f=flows[j]
+      local m=Part(f)
+      local a=m.rightCell
+      for key in pairs(a.filters) do if key~="includeSpellIDs" then return end end
+      if PixelsPerUnit(f.region)~=px or PixelsPerUnit(f.start)~=px or PixelsPerUnit(m.clip)~=px or Busy(f.start) or Busy(m.clip) or Busy(m.presence)
+          or step and a.step~=step or f.rightPair and f.rightPair.chunk then return end
+      step,tall=a.step,math.max(tall,a.tall)
+      sides[j]={flow=f,m=m,cell=a}
+    end
+    if not p then p={reserve={}};anchor.faMissingStrip=p end
+    if math.abs(step*px-math.floor(step*px+.5))>.001 then return end
+    if p.declinedStep==step and p.declinedHeight==tall and p.declinedPx==px then return end
+    local success,format=pcall(measure,step,tall,px)
+    if not success or not format then
+      p.declinedStep,p.declinedHeight,p.declinedPx=step,tall,px
+      return
+    end
+    for j,s in ipairs(sides) do
+      if s.flow.rightPair and not Display.ReleaseRightPair(s.flow.rightPair) then return end
+      if not s.m.presence.faEnabled or s.flow.endFrame~=s.m.presence then return end
+    end
+    if not pcall(linkStrip,p,anchor,sides,px,format) then
+      p.failed=true
+      Display.ReleaseRightPair(p)
+      return
+    end
+    return p
+  end
+
+  -- Both sets use independent HELPFUL player slots with the same processing
+  -- policy. Move only the transparent markers to the timer host. Its
+  -- parent, level, alpha, artwork and all timer filters stay as configured.
+  local function combine(p,t,flows,group)
+    local host=t.host
+    if not p.format or not t.live or t.retired or t.group~=group or t.failed or t.owedStrip or t.borrower
+      or p.chunk+#t.liveCells~=#flows or not host.faEnabled or host.faPending~=nil
+      or not p.host.faEnabled or p.host.faPending~=nil or Busy(host) or Busy(p.host)
+      or PixelsPerUnit(host)~=p.px then return end
+    for j=1,p.chunk do
+      local s=p[j]
+      if s.flow~=flows[j] or s.flow.region:GetParent()~=host:GetParent()
+        or Busy(s.flow.start) or Busy(s.m.clip) or Busy(s.m.presence) then return end
+    end
+    for j,s in ipairs(t.liveCells) do
+      if s.flow~=flows[p.chunk+j] or s.parked then return end
+    end
+    local original=p.host
+    original:SetEnabled(false)
+    assert(original.faEnabled==false and original.faPending==nil)
+    t.markers=t.markers or {}
+    p.solo,p.soloSlots,p.timer,t.borrower=original,p.reserve,t,p
+    p.host,p.reserve=host,t.markers
+    for j=1,p.chunk do
+      t.markerCount=j
+      addStripSlot(p,j,p[j],p.format)
+    end
+    -- All reused markers first point to the host. CommitMissingStrip
+    -- reconnects them to their starts only after every row join succeeds.
+    for j=1,p.chunk do
+      local s=p[j]
+      local a,m,label=s.cell,s.m,s.slot.text
+      local x,y=a.x-a.step-p.format.x,a.y+p.format.y
+      m.clip:SetPoint("TOPLEFT",label,"BOTTOMRIGHT",x-a.margin,y+a.margin)
+      m.clip:SetPoint("BOTTOMRIGHT",label,"BOTTOMRIGHT",x+a.width+a.margin,y-a.height-a.margin)
+      s.flow.endFrame,s.flow.missingEnd=label,label
+    end
+    p.pendingStrip=true
+  end
+  function Display.TryCombinedStrip(p,t,flows,group)
+    if p.timer or p.comboFailed or RestrictedNow() then return end
+    if not pcall(combine,p,t,flows,group) then
+      p.comboFailed=true
+      local driver=p[1] and p[1].flow.region.blizzardAuraDisplay
+      if Display.ReleaseRightPair(p) and driver and driver.data then Display.QueueRightPair(driver.data) end
+    end
+  end
+
+  function Display.CommitMissingStrip(p)
+    if not p.live or RestrictedNow() then return true end
+    for j=1,p.chunk do
+      local flow=p[j].flow
+      if not flow.startPlaced or j<p.chunk and not flow.followerPlaced or p.retry then
+        p.failed=true
+        Display.ReleaseRightPair(p)
+        return false
+      end
+    end
+    if p.pendingStrip then
+      p.pendingStrip=nil
+      for j=1,p.chunk do
+        local s=p[j]
+        if not pcall(s.slot.h.SetPoint,s.slot.h,"TOPRIGHT",s.flow.start,"TOPLEFT",s.shift,0) then
+          p.failed=true
+          Display.ReleaseRightPair(p)
+          return false
+        end
+      end
+    end
+    return true
+  end
+
+
+  function Display.ArrangeRightPairs(group,flows,anchor)
+    local ok = not WeakAuras.IsOptionsOpen() and not (WeakAuras.IsPaused and WeakAuras.IsPaused()) and not Display.FlowGroupOwned(group) and not Display.MergesAcross(group)
+    local stripPool=strip(group,flows,ok,anchor)
+    for index,flow in ipairs(flows) do
+      local p = flow.rightPair
+      if p and not p.chunk and (not ok or not p.live or not p.host.faEnabled or p.host.faPending ~= nil
+          or flow == p[1].flow and flows[index+1] ~= p[2].flow
+          or flow == p[2].flow and flows[index-1] ~= p[1].flow
+          or not Part(flow)) then Display.ReleaseRightPair(p) end
+    end
+    if not ok then return end
+    -- Limit initial native allocations. Each pair needs two groups,
+    -- each created by the client in batches of ten. Leave excess
+    -- reminders fully functional through their individual helpers.
+    local room = 8
+    for _,flow in ipairs(flows) do
+      local p = flow.rightPair
+      if p and p.live and p[1].flow == flow then room = room - (p.chunk and 4 or 1) end
+    end
+    if room <= 0 then return stripPool end
+    local restricted = RestrictedNow()
+    for index=(stripPool and stripPool.chunk or 0)+1,#flows-1 do
+      local left,right = flows[index],flows[index+1]
+      if not left.rightPair and not right.rightPair then
+        local a,b = Part(left),Part(right)
+        if a and b and a ~= b and a.presence.faEnabled and b.presence.faEnabled
+          and left.endFrame == a.presence and right.endFrame == b.presence
+          and b.rightCell.width+2*b.rightCell.margin <= 360
+          and not Busy(left.start) and not Busy(right.start) then
+          if restricted then afterCombat[group] = true; return end
+          local x,y = RowOffset(right,left)
+          local px = PixelsPerUnit(left.region)
+          if px and px == PixelsPerUnit(right.region) and x == 0 and y == 0 and not Busy(a.clip)
+            and not Busy(b.clip) and not Busy(a.presence) and not Busy(b.presence) then
+            local p = left.region.faRightPool or {}
+            left.region.faRightPool = p
+            if not p.failed and not p.building and not p[1] and not p[2] then
+              if not pcall(Join,p,left,right,a,b) then
+                p.failed = true
+                Display.ReleaseRightPair(p)
+              elseif p.live then
+                room = room - 1
+                if room == 0 then return stripPool end
+              end
+            end
+          end
+        end
+      end
+    end
+    return stripPool
+  end
+end
+
+-- Compatible Remaining Time members use the same filters and native timer
+-- bindings as independent displays. Each has a countdown, icon+swipe and
+-- forward measurement. Centred rows also need a reverse half-width slot.
+-- The ordinary lists remain available for edits, hides and any failed setup.
+do
+  local cap = 8
+  local function part(f,group)
+    local r = f and f.region
+    local d = r and r.blizzardAuraDisplay
+    local i = d and d.active and d.flow == f and d.instances and d.instances[1]
+    if not i or d.instances[2] or d.probeBuild or d.groupResultOwned or d.gridMember or d.screenMemberMode
+       or f.home or f.startPrewired or f.content or not f.start
+       or not f.remain or f.endFrame ~= f.remain
+       or i.boundUnit ~= "player" or not i.visible or not i.applied or i.unitGlow or i.slotMain
+       or i.chained or i.independent or i.previewMuted or i.retainedMuted or i.styleEarly
+       or i.flowMeasureActive or i.flowShadowActive or i.timeTail or not i.single
+       or i.single.listDisabled or i.recipientRetry or i.anchoredTo ~= r or not i.anchored
+       or not i.container.faEnabled or i.container.faPending ~= nil or i.container.faStalePoints
+       or r.faTimeTailMember or r.faFrameReader or r.faFrameBinding or r.secretAuraSamplesActive
+       or not r:IsVisible() or Busy(r) or Busy(i.container) or Busy(f.start) then return end
+    local stock=i.flowRemainSlots and i.flowRemainSlots[FLOW_REMAIN]
+    if not stock or not stock.complete or not stock.enabledApplied or f.remain ~= stock.text then return end
+    if f.growth == GROWTH.CENTER_HORIZONTAL then
+      local half=i.flowRemainSlots[FLOW_REMAIN_SHADOW]
+      if not f.shadowStart or Busy(f.shadowStart) or f.shadowKind ~= "remain"
+          or not half or not half.complete or not half.enabledApplied or f.shadowRemain ~= half.text then return end
+    elseif f.shadowStart or f.growth ~= GROWTH.RIGHT then return end
+    local icon=i.single.slots and i.single.slots.FARemainIcon
+    if not icon or not icon.used or not icon.enabledApplied or not icon.button then return end
+    for key,v in pairs(i.single.slots) do
+      if v.used and key ~= "FARemainIcon" then return end
+    end
+    local data = d.data
+    if not data or data ~= i.data or Display.FlowGroup(data) ~= group or data.regionType ~= "icon"
+       or data.triggers[2] or (data.conditions and next(data.conditions)) or data.useTooltip
+       or data.frameLevel or data.frameStrata and data.frameStrata ~= 1
+       or data.scale and data.scale ~= 1 or data.anchorFrameParent or data.anchorFrameType and data.anchorFrameType ~= "SCREEN"
+       or data.load and data.load.use_combat ~= nil or Display.MaxAuras(data) ~= 1 then return end
+    local cfg = data.blizzardAuraDisplay
+    if not cfg or cfg.glow or cfg.unitGlow or cfg.tooltip
+       or not cfg.actionSounds and cfg.soundMode and cfg.soundMode ~= "none"
+       or Display.FlashLength(data) > 0 or Display.AuraAnimation(data,"start")~="none" or Display.AuraAnimation(data,"main")~="none" then return end
+    for _,anim in pairs(data.animation or {}) do
+      if type(anim)=="table" and anim.type and anim.type~="none" then return end
+    end
+    for _,action in pairs(data.actions or {}) do
+      if type(action)=="table" and (action.do_sound or action.do_custom or action.do_message) then return end
+    end
+    for _,e in ipairs(data.subRegions or {}) do
+      if e.secretAuraDetached or Display.IsDetachedElement(data,e) then return end
+      if e.type=="subtext" then
+        if e.text_visible ~= false and e.text_text ~= "%p" and e.text_text ~= "%l" then return end
+      elseif e.type ~= "subbackground" and e.type ~= "subborder" then return end
+    end
+    local t = Display.GetTrigger(data)
+    if not t or t.unit ~= "player" or t.debuffType ~= "HELPFUL" or Display.FilterString(t) ~= "HELPFUL"
+       or Display.ShowOn(t) ~= "showOnActive" or not Display.RemainingWindow(t)
+       or Display.StackFilter(t) or Display.TotalFilter(t) or t.ignoreDead or t.ignoreDisconnected or t.ignoreInvisible or t.ignoreSelf or t.unitExists
+       or t.useUnitNames or t.useUnitRoles or t.useUnitClass or t.useHostility or Display.IncludesPets(t)
+       or t.secretTracking or t.secretGained or t.auraTracking and t.auraTracking~="native" then return end
+    local candidates = Display.CandidateFilters(data)
+    local ids = candidates and candidates.includeSpellIDs
+    if not ids or not next(ids) then return end
+    for k in pairs(candidates) do if k ~= "includeSpellIDs" then return end end
+    return i,t,candidates
+  end
+
+  -- During the pooled icon initializer only. A static probe measures plain
+  -- texture markup. Never read the assigned label or its resulting width.
+  function Display.TimerGateWidth(slot,button,region,data,t,width,margin,px)
+    local f=region.blizzardAuraDisplay.flow
+    if not px or px~=PixelsPerUnit(region) or RestrictedNow() or not f
+        or f.start~=Display.ContentAnchor(region) or margin*px<16 then return end
+    local _,gap=Display.FlowGrowth(data)
+    local length=width+gap
+    if gap<0 or 4*length < width+1.5*margin+10/px then return end
+    for _,e in ipairs(data.subRegions or {}) do
+      if e.type=="subborder" and e.border_visible~=false then
+        local reach=math.abs(tonumber(e.border_offset) or 0)+(tonumber(e.border_size) or 2)
+        if reach*(e.border_ppscale and 1 or px)>margin*px/2-4 then return end
+      end
+    end
+    -- The duration slot owns this label. Never reuse a bound label if
+    -- its button is replaced or add a second native slot for this key.
+    local saved=slot.flowRemainSlots.gateWidth
+    if saved and saved.button~=button then return end
+    slot.flowRemainSlots.gateWidth=saved or {button=button,inlineGate=true}
+    local m,fill=MeasureText(region,slot,"gateWidth",data,t,GROWTH.RIGHT,f.start,length)
+    if not m or m.back~=f.remainBack then return end
+    local h=m.helper or CreateFrame("Frame",nil,button,"DisableUntrustedLayoutScriptsTemplate")
+    m.helper=h
+    h:EnableMouse(false)
+    -- The helper and clip are unsized. Their centres double the edge
+    -- twice. Padding keeps both axes positive even with empty text.
+    local pad=2*(width+margin)
+    h:SetPoint("TOPLEFT",m.text,"TOPLEFT",-pad,pad)
+    h:SetPoint("CENTER",m.text,"TOPRIGHT",0,0)
+    m.pad,m.offset=pad,-pad-0.75*margin-2/px
+    return m,fill
+  end
+
+  -- The gate button and the timer slot have identical filter and sort.
+  -- For a plain %p, use the gate swipe's own formatter.  Leave the gate
+  -- label, including its independent open/closed and width rules, alone.
+  -- This runs only while styling a pooled slot on a disabled container.
+  function Display.TimerDigits(me,region,data,op,x,width,height,margin,px)
+    if not me.inlineWidth or not px or op~="<" or not x or x<1 or x>3600 or x%1~=0
+        or not data.cooldown or OmniCC or ElvUI or RestrictedNow() then return end
+    -- Only one plain, opaque timer with room inside this gate.
+    local e,index
+    for i,t in ipairs(data.subRegions) do
+      if t.type=="subtext" and t.text_visible~=false and t.text_text=="%p" then
+        if e then return end
+        e,index=t,i
+      end
+    end
+    if not e or e.text_text_format_p_time_format~=0 or e.text_text_format_p_time_dynamic_threshold~=0
+        or e.text_text_format_p_time_mod_rate==false or not e.text_fontSize
+        or e.text_selfPoint~="AUTO" or e.text_automaticWidth~="Auto" or e.rotateText~="NONE"
+        or (e.anchor_point~="CENTER" and e.anchor_point~="OUTER_BOTTOM")
+        or (e.text_anchorXOffset or e.anchorXOffset or 0)~=0
+        or math.abs(e.text_anchorYOffset or e.anchorYOffset or 0)>1
+        or math.abs(e.text_shadowXOffset or 0)>1 or math.abs(e.text_shadowYOffset or 0)>1
+        or (e.text_alpha or 1)~=1 or e.text_color and (e.text_color[4] or 1)~=1
+        or width<2.5*e.text_fontSize or margin<height*0.05+1.5*e.text_fontSize+3/px then return end
+    local function same(v,want)
+      return not issecretvalue(v) and v==want
+    end
+    local c=me.cooldown
+    if not (c.GetCountdownFontString and c.SetCountdownFormatter and c.GetCountdownFormatter
+        and c.GetHideCountdownNumbers and c.GetMinimumCountdownDuration and c.GetUseAuraDisplayTime) then return end
+    local fmt=assert(Private.GetDurationTextFormatter(e.text_text_format_p_time_legacy_floor and 0 or 99,
+      0,e.text_text_format_p_time_precision or 1,false,0,
+      {key="pooled-less-"..x,baseVisible=false,conds={{0,x,nil,true}}}))
+    local numbers=c:GetCountdownFontString()
+    if issecretvalue(numbers) or not numbers then return end
+    local h=me.digitLayer
+    if not h then
+      h=CreateFrame("Frame",nil,me.clip,"DisableUntrustedLayoutScriptsTemplate")
+      me.digitLayer=h
+      h:EnableMouse(false)
+      h:Hide()
+      numbers:SetParent(h)
+    end
+    assert(same(numbers:GetParent(),h))
+    numbers:SetDrawLayer("OVERLAY",0)
+    -- Follow the original text's nominal box and layer, independently
+    -- of the pixel-rounded icon. Its parent still clips it on a clear.
+    h:ClearAllPoints()
+    h:SetPoint("TOPLEFT",Display.ContentAnchor(region),"TOPLEFT")
+    h:SetSize(width,height)
+    if e.anchor_point=="OUTER_BOTTOM" then
+      if not me.digitOuter then
+        me.digitOuter=CreateFrame("Frame",nil,h,"DisableUntrustedLayoutScriptsTemplate")
+        me.digitOuter:EnableMouse(false)
+        me.digitOuter:SetPoint("CENTER",h,"CENTER")
+      end
+      me.digitOuter:SetSize(width*1.1,height*1.1)
+    end
+    me.digitAttempt=true
+    c:SetUseAuraDisplayTime(true)
+    c:SetMinimumCountdownDuration(0)
+    c:SetCountdownFormatter(fmt)
+    c:SetHideCountdownNumbers(false)
+    assert(same(c:GetHideCountdownNumbers(),false) and same(c:GetMinimumCountdownDuration(),0)
+      and same(c:GetUseAuraDisplayTime(),true) and same(c:GetCountdownFormatter(),fmt))
+    Display.StyleText(numbers,{button=h,outer=me.digitOuter},Display.TextSettings(e),"text",18,"CENTER",0,0,data)
+    numbers:SetAlpha(1)
+    Display.TextLayout(numbers,e.text_automaticWidth,e.text_fixedWidth,e.text_wordWrap)
+    return index
+  end
+
+  local function prepare(p,slot,f,i,t,candidates)
+    local host,region,data=p.host,f.region,i.data
+    local n=slot.number
+    local key="FATimer"..n
+    local method,direction=Display.SortOrder(data,t)
+    local width,height=Display.Dimensions(data)
+    local _,gap=Display.FlowGrowth(data)
+    slot.container,slot.data=host,data
+    if not slot.button then
+      host:AddAuraSlot(key,"HELPFUL",{
+        sortMethod=method, sortDirection=direction, candidateFilters=candidates,
+        initializeFrame=function(button)
+          slot.button=Display.BuildNativeButton(host,button,false,nil,true)
+        end})
+      assert(slot.button)
+    else
+      host:SetAuraSlotCandidateFilters(key,candidates)
+      host:SetAuraSlotSortMethod(key,method,direction)
+    end
+    local native=slot.button
+    native.instance,native.region,native.record=slot,region,1
+    native.button:SetSize(width,height)
+    -- A child of the ordinary reader is two levels above its region.
+    -- Use that public level even if the native buttons are inaccessible.
+    local level=region:GetFrameLevel()
+    assert(not issecretvalue(level))
+    native.button:SetFrameLevel(level+2)
+    native.button:SetPoint("TOPLEFT",f.start,"TOPLEFT",0,0)
+    Display.StyleNative(native,data,region)
+    local op,x=Display.RemainingWindow(t)
+    slot.styleEarly,slot.lateFailed=true,0
+    assert(Display.ConfigureTimeIcon(slot.single,slot,region,data,t,op,x))
+    local button=slot.single.slots[slot.timeIconKey].button
+    button:SetFrameLevel(level+2)
+    local icon=slot.single.slots[slot.timeIconKey]
+    if icon.inlineDigits then
+      local frame=assert(native.elementFrames["shared"..icon.inlineDigits])
+      local depth=frame:GetFrameLevel()
+      assert(not issecretvalue(depth) and type(depth)=="number")
+      icon.digitLayer:SetFrameLevel(depth)
+      icon.digitLayer:Show()
+    end
+    assert(host:SetAuraSlotEnabled(key,not icon.inlineDigits)~=false)
+    if icon.inlineDigits and host.IsAuraSlotEnabled then
+      local active=host:IsAuraSlotEnabled(key)
+      assert(not issecretvalue(active) and active==false)
+    end
+    local lower,upper=Display.RemainingRange(t)
+    local m=icon.inlineWidth
+    if m then
+      if slot.flowRemainSlots["FAWidth"..n] then host:SetAuraSlotEnabled("FAWidth"..n,false) end
+    else
+      m=MeasureText(region,slot,"FAWidth"..n,data,t,GROWTH.RIGHT,f.start,width+gap,lower,upper)
+      assert(m and m.complete)
+    end
+    assert(m.back==f.remainBack and slot.lateFailed==0)
+    local side={slot=slot,inst=i,flow=f,start=f.start,measure=m.text,original=f.remain}
+    if data.load and data.load.use_alive ~= nil then
+      side.aliveData,side.epoch,side.filters=data,region.blizzardAuraDisplay.settingsEpoch,candidates
+      side.op,side.limit=op,x
+    end
+    -- A centred prefix needs the same independent reverse half-step as
+    -- each individual list. The client drives both from the same filter.
+    local key="FAHalfWidth"..n
+    if f.growth == GROWTH.CENTER_HORIZONTAL then
+      local sh=MeasureText(region,slot,key,data,t,f.growth.shadow,f.shadowStart,
+        Display.FlowHalf(region,width+gap),lower,upper)
+      assert(sh and sh.complete and sh.back==f.shadowRemainBack and slot.lateFailed==0)
+      side.half,side.originalHalf,side.shadowStart=sh.text,f.shadowRemain,f.shadowStart
+    elseif slot.flowRemainSlots[key] then
+      host:SetAuraSlotEnabled(key,false)
+    end
+    slot.styleEarly=nil
+    return side
+  end
+
+  -- Keep the allocated artwork for reuse, without retaining the last
+  -- display definition or its region through a parked timer slot.
+  local function unbind(slot)
+    local icon=slot.single.slots and slot.single.slots[slot.timeIconKey]
+    if icon then icon.gateSerial=nil end
+    slot.data=nil
+    if slot.button then slot.button.region,slot.button.instance=nil,nil end
+  end
+
+  local function resume(side,skip,region)
+    unbind(side.slot)
+    local i,f=side.inst,side.flow
+    local r=f.region
+    if f.endFrame==side.measure then f.endFrame=side.original end
+    if side.half and f.shadowRemain==side.half then f.shadowRemain=side.originalHalf end
+    i.timeTail,r.faTimeTailMember=nil,nil
+    if i~=skip and r~=region and i.visible and i.container.faEnabled~=true then
+      local h=i.container
+      if Busy(h) or not pcall(h.SetEnabled,h,true) and not pcall(h.SetEnabled,h,true) then
+        Display.NotePendingRelayout(r)
+      end
+    end
+  end
+
+  local function stop(p,skip,region)
+    if not p.live then return end
+    local keep = p.borrower and Display.DropStripBeforeTimers(p)
+    p.live,p.pendingCommit,p.retired,p.count,p.asleep=nil,nil,nil,nil,nil
+    local host=p.host
+    if host and not keep then
+      if not pcall(host.SetEnabled,host,false) and not pcall(host.SetEnabled,host,false) then
+        p.failed=true
+        if not Busy(host) then pcall(host.Hide,host) end
+      end
+    end
+    local row=p.group
+    for _,side in ipairs(p.liveCells) do if not side.parked then resume(side,skip,region) end end
+    p.liveCells,p.group=nil,nil
+    if row and RestrictedNow() then afterCombat[row]=true end
+  end
+
+  -- During lockdown keep siblings on their current native slots. Their
+  -- ordinary lists may hang from an earlier member's restricted width and
+  -- be unavailable until the client allows layout changes again.
+  local function park(p,n)
+    local host=p.host
+    if p.liveCells[n].half then host:SetAuraSlotEnabled("FAHalfWidth"..n,false) end
+    if p.reserve[n].flowRemainSlots["FAWidth"..n] then host:SetAuraSlotEnabled("FAWidth"..n,false) end
+    for _,prefix in ipairs({"FATimer","FAGate"}) do
+      host:SetAuraSlotEnabled(prefix..n,false)
+    end
+  end
+  function Display.LeaveTimeTail(p,r,i,reapply)
+    if p.live and RestrictedNow() and not p.pendingCommit then
+      for n,side in ipairs(p.liveCells) do
+        if not side.parked and side.flow.region==r and not Busy(p.host) then
+          if pcall(park,p,n) then
+            side.parked=true
+            p.retired=true
+            afterCombat[p.group]=true
+            resume(side,i,not reapply and r or nil)
+            p.count=p.count-1
+            if p.count==0 then
+              -- An identical Alive row can return before the combat ends.
+              -- All its slots are off. Keep the wiring until the exit pass.
+              if side.aliveData and not p.borrower and not reapply and pcall(p.host.SetEnabled,p.host,false)
+                and p.host.faEnabled==false and p.host.faPending==nil then
+                p.asleep=true
+              elseif not (side.aliveData and p.borrower and not reapply) then stop(p) end
+            end
+            return
+          end
+          p.failed=true
+          break
+        end
+      end
+    end
+    stop(p,i,not reapply and r or nil)
+  end
+
+  function Display.KeepTimeTail(i,r,unit,force,editor,worldRefresh)
+    local p=i.timeTail
+    if p.live and p.host.faEnabled and p.host.faPending==nil and unit=="player"
+       and not editor and r:IsShown() and i.visible and i.container.faEnabled==false then
+      -- Entering the world asks each display to refresh. This token
+      -- never rebinds. One accepted request per frame covers them all.
+      -- The client continues to process UNIT_AURA for every change.
+      if force then
+        local now=GetTime()
+        -- Missing and timer regions can arrive in either order.
+        local link=worldRefresh and p.borrower and p.borrower.live and p.borrower[1]
+        if link and worldRefresh[p.host]==link then return true end
+        if link or p.lastRefresh~=now then
+          local accepted=Display.RequestBoundAuraRefresh(p.host,"player","player",true,true)
+          if link and accepted==0 then
+            accepted=Display.RequestBoundAuraRefresh(p.host,"player","player",true,true)
+          end
+          if accepted>0 then
+            if link then worldRefresh[p.host]=link end
+            p.lastRefresh=now
+          else
+            -- A refused refresh must still reach the normal retry path.
+            stop(p)
+            return
+          end
+        end
+      end
+      return true
+    end
+    stop(p)
+  end
+
+  local function build(p,group,flows,first,last)
+    local leader=flows[first].region
+    local px=PixelsPerUnit(leader)
+    if not px then return end
+    local parent=leader:GetParent()
+    if not parent or Busy(parent) or PixelsPerUnit(parent)~=px then return end
+    local alpha=leader:GetAlpha()
+    if issecretvalue(alpha) or type(alpha)~="number" then return end
+    local list={}
+    for j=first,last do
+      local f=flows[j]
+      local i,t,c=part(f,group)
+      if not i or PixelsPerUnit(f.region)~=px or f.region:GetParent()~=parent
+          or f.region:GetFrameStrata()~=leader:GetFrameStrata()
+          or (i.data.alpha or 1)~=(flows[first].region.blizzardAuraDisplay.data.alpha or 1) then return end
+      local a=f.region:GetAlpha()
+      if issecretvalue(a) or a~=alpha then return end
+      list[#list+1]={f,i,t,c}
+    end
+    local host=p.host
+    if not host then
+      local ok
+      host,ok=Display.CreateAuraContainer(parent,group,true,"remaining timers")
+      p.host=host
+      host:SetEnabled(false)
+      assert(ok and not Busy(host))
+      host:SetAuraProcessingPolicy(CustomAuraContainerAuraProcessingPolicy.None)
+      host:SetUnit("player")
+    end
+    assert(host.faEnabled==false and not Busy(host))
+    if host:GetParent()~=parent then host:SetParent(parent) end
+    host:SetFrameStrata(leader:GetFrameStrata())
+    host:SetAlpha(alpha)
+    host:SetPoint("TOPLEFT",parent,"TOPLEFT")
+    local level=leader:GetFrameLevel()
+    assert(not issecretvalue(level))
+    host:SetFrameLevel(level+1)
+    local cells={}
+    for n,args in ipairs(list) do
+      local s=p.reserve[n]
+      if not s then
+        s={number=n,single={},flowRemainSlots={},timeIconKey="FAGate"..n}
+        p.reserve[n]=s
+      end
+      cells[n]=prepare(p,s,args[1],args[2],args[3],args[4])
+    end
+    for n=#list+1,#p.reserve do
+      host:SetAuraSlotEnabled("FATimer"..n,false)
+      host:SetAuraSlotEnabled("FAGate"..n,false)
+      if p.reserve[n].flowRemainSlots["FAWidth"..n] then host:SetAuraSlotEnabled("FAWidth"..n,false) end
+      if p.reserve[n].flowRemainSlots["FAHalfWidth"..n] then host:SetAuraSlotEnabled("FAHalfWidth"..n,false) end
+    end
+    host:Show()
+    p.lastRefresh=nil
+    p.group,p.liveCells,p.live,p.count=group,cells,true,#cells
+    host:SetEnabled(true)
+    assert(host.faEnabled and not host.faPending)
+
+    for _,side in ipairs(cells) do
+      side.inst.timeTail,side.flow.region.faTimeTailMember=p,p
+      side.flow.endFrame=side.measure
+      if side.half then side.flow.shadowRemain=side.half end
+    end
+    p.pendingCommit=true
+    return p
+  end
+
+  local function arm(p,anchor)
+    local group=p.waiting
+    p.waiting=nil
+    if group and not p.live and not p.failed and WeakAuras.GetData(group.id)==group
+      and Private.regions[group.id] and Private.regions[group.id].region==anchor then
+      p.arming=true
+      local ok,err=pcall(Display.RechainFlow,group)
+      p.arming=nil
+      if not ok then
+        p.failed=true
+        stop(p)
+        error(err,0)
+      end
+    end
+  end
+
+  -- A pure reorder moves links but leaves filters and slot numbers alone.
+  -- Parking a member must still address its original slot in the host.
+  local function prefixIndex(flows,count,side,slot)
+    if flows[slot]==side.flow then return slot end
+    for pos=1,count do if flows[pos]==side.flow then return pos end end
+  end
+
+  -- On resurrection, a follower can still be anchored to a retired
+  -- timer's measurement. Resume the exact slot driving that measurement
+  -- without moving the follower or rebuilding native artwork in combat.
+  local function wake(p,flows,last,centred)
+    local first=centred and 0 or last-#p.liveCells
+    if first<0 or Busy(p.host) or p.host.faPending~=nil then return end
+    for j,s in ipairs(p.liveCells) do
+      if flows[first+j]~=s.flow or s.flow.start~=s.start or (s.half~=nil)~=centred then return end
+      if s.parked then
+        local r=s.flow.region
+        local i,t,c=part(s.flow,p.group)
+        if not i or i~=s.inst or not s.aliveData or i.data~=s.aliveData or s.epoch~=r.blizzardAuraDisplay.settingsEpoch
+          or s.flow.endFrame~=s.original or s.flow.shadowStart~=s.shadowStart or s.flow.shadowRemain~=s.originalHalf
+          or r:GetParent()~=p.host:GetParent() or not SameMeasureSettings(s.filters,c) then return end
+        local op,x=Display.RemainingWindow(t)
+        if op~=s.op or x~=s.limit then return end
+      end
+    end
+    for j,s in ipairs(p.liveCells) do
+      if s.parked then
+        local slot,r=s.slot,s.flow.region
+        s.parked=nil
+        s.inst.timeTail,r.faTimeTailMember=p,p
+        s.flow.endFrame=s.measure
+        if s.half then s.flow.shadowRemain=s.half end
+        slot.data,slot.button.region,slot.button.instance=s.inst.data,r,slot
+        local icon=slot.single.slots[slot.timeIconKey]
+        if s.half then assert(p.host:SetAuraSlotEnabled("FAHalfWidth"..j,true)~=false) end
+        if not icon.inlineWidth then assert(p.host:SetAuraSlotEnabled("FAWidth"..j,true)~=false) end
+        if not icon.inlineDigits then assert(p.host:SetAuraSlotEnabled("FATimer"..j,true)~=false) end
+        assert(p.host:SetAuraSlotEnabled("FAGate"..j,true)~=false)
+        s.inst.container:SetEnabled(false)
+        assert(s.inst.container.faEnabled==false and s.inst.container.faPending==nil)
+        p.count=p.count+1
+      end
+    end
+    if p.asleep then p.host:SetEnabled(true) end
+    assert(p.host.faEnabled and p.host.faPending==nil)
+    p.asleep,p.retired=nil,nil
+  end
+
+  function Display.PrepareTimeTail(anchor,group,flows,g)
+    -- Keep the authored order. Only a leading run can share on centred
+    -- rows, with at most four extra reverse measurements per anchor.
+    local centred=g==GROWTH.CENTER_HORIZONTAL
+    local last=#flows
+    if centred then
+      last=0
+      while last<4 and flows[last+1] and flows[last+1].remain do last=last+1 end
+    end
+    local p=anchor.faTimeTail
+    if p and p.borrower and not p.live then afterCombat[group]=true;return end
+    if p and p.owedStrip and not RestrictedNow() and not Display.ClearTimerMarkers(p) then
+      p.failed=true
+      stop(p)
+    end
+    local permitted=(g==GROWTH.RIGHT or centred and CanJoinTail(group))
+      and Display.CanShareTimerArtwork() and not Display.FlowGroupOwned(group)
+      and not Display.MergesAcross(group) and not WeakAuras.IsOptionsOpen()
+      and not (WeakAuras.IsPaused and WeakAuras.IsPaused())
+    if p and p.live then
+      if permitted and group==p.group and RestrictedNow() and (p.host.faEnabled or p.asleep) then
+        afterCombat[group]=true
+        if p.retired and last>=#p.liveCells and not pcall(wake,p,flows,last,centred) then
+          stop(p)
+          return
+        end
+        if p.asleep then return end
+        return p
+      end
+      local first=last-#p.liveCells
+      if permitted and group==p.group and p.host.faEnabled and not p.retired
+          and (centred and first==0 or not centred and (#p.liveCells==cap or first<1 or not flows[first].remain)) then
+        local same=true
+        for j,s in ipairs(p.liveCells) do
+          if (flows[first+j]~=s.flow and not (centred and prefixIndex(flows,last,s,j)))
+              or s.flow.start~=s.start or s.inst.timeTail~=p
+              or s.flow.remain~=s.original or s.flow.endFrame~=s.measure
+              or centred and (not s.half or s.shadowStart~=s.flow.shadowStart or s.half~=s.flow.shadowRemain
+                or Busy(s.shadowStart) or Busy(s.start))
+              or not centred and s.half then same=false;break end
+        end
+        if same then return p end
+      end
+      stop(p)
+    end
+    if not permitted or p and p.failed or last<2 then return end
+    local first=last
+    if not flows[first].remain then return end
+    local lead=flows[first].region.blizzardAuraDisplay
+    local instance=lead and lead.instances and lead.instances[1]
+    local slots=instance and instance.single and instance.single.slots
+    if not slots or not slots.FARemainIcon or not slots.FARemainIcon.used then return end
+    while first>1 and first>last-cap+1 and flows[first-1].remain do first=first-1 end
+    if first==last then return end
+    if RestrictedNow() then afterCombat[group]=true;return end
+    if not p then p={reserve={}};anchor.faTimeTail=p end
+    if p.arming then
+      local ok,result=pcall(build,p,group,flows,first,last)
+      if ok then return result end
+      p.failed=true
+      stop(p)
+      if p.host then pcall(p.host.SetEnabled,p.host,false) end
+      for _,slot in ipairs(p.reserve) do unbind(slot) end
+    elseif not p.waiting then
+      p.waiting=group
+      C_Timer.After(0,function() arm(p,anchor) end)
+    end
+  end
+
+  local function commit(p,flows,pending)
+    for j,s in ipairs(p.liveCells)do
+      local pos=s.half and assert(prefixIndex(flows,#p.liveCells,s,j)) or j
+      assert(s.flow.start==s.start and s.flow.startPlaced and (pos==#p.liveCells or s.flow.followerPlaced))
+      if s.half then
+        assert(s.flow.shadowStart==s.shadowStart and s.flow.shadowRemain==s.half and s.shadowStart.faPlace)
+        local nextFlow=flows[pos+1]
+        local nextStart=nextFlow and nextFlow.shadowStart or flows[1].start
+        assert((not nextFlow or s.flow.followerPlaced) and nextStart.faPlace and nextStart.faPlace[2]==s.half)
+      end
+      if pending then s.inst.container:SetEnabled(false) end
+      assert(s.inst.container.faEnabled==false)
+    end
+  end
+
+  function Display.CommitTimeTail(p,flows)
+    local pending=p.pendingCommit
+    -- A live prefix also has two joins to the following display. On an
+    -- unrestricted rechain, refuse either broken edge before keeping it.
+    if not pending and (not p.live or not p.liveCells[1].half or RestrictedNow()) then return true end
+    p.pendingCommit=nil
+    if pcall(commit,p,flows,pending) then return true end
+    p.failed=true
+    stop(p)
+    return false
+  end
+end
+
 function Display.RechainFlow(group, exitFrames)
   if not group then return end
   if loadScan > 0 then queued[group] = true; return end
+  local owner = Private.regions[group.id]
+  local anchor = owner and owner.region
+  local pool = anchor and anchor.faMeasuredTail
+  if pool and pool.popup and pool.popup.owed and not RestrictedNow() then Display.StopPopup(pool.popup) end
+  if pool and (pool.live or pool.owed) and not CanJoinTail(group) then Display.ReleaseShadowPool(pool) end
   -- Profiling breakdown of a rechain (no cost unless profiling runs).
   Private.StartProfileSystem("aura (modern) - group layout: merge")
   Display.RefreshFlowMerge(group)
@@ -5295,6 +6892,7 @@ function Display.RechainFlow(group, exitFrames)
   local combat = InCombatLockdown()
   if combat then afterCombat[group] = true end
   local flows, modernFlows = {}, {}
+  local rightPairs
   local g = GROWTH[group.blizzardFlowGrowth] or GROWTH.RIGHT
   -- ForeverAuras: a group-owned row (FlowGroupOwned) starts at the group's
   -- own anchor and chains every member in the group's order; ordinary
@@ -5350,6 +6948,11 @@ function Display.RechainFlow(group, exitFrames)
       -- ordinary display can be placed: such a display keeps its own position.
       if not flow.home or flow.stand then
         modernFlows[#modernFlows + 1] = flow
+        if g == GROWTH.RIGHT and native and native.instances then
+          local inst = native.instances[1]
+          local m = inst and inst.single and inst.single.missing
+          if m and (m.rightCell or m.rightPair) then rightPairs = true end
+        end
         if flow.stand then NormalWarning(normal, nil); Display.SyncStandSecure(region, normal); PlaceNormalRegion(region, normal) end
       elseif g.shadow then
         NormalWarning(normal, L["With Centered growth this display keeps its own position: only icons and texts join a centred row (with the old row layout off, also textures, bars and progress textures)."])
@@ -5375,6 +6978,16 @@ function Display.RechainFlow(group, exitFrames)
   end
   for _, flow in ipairs(modernFlows) do flows[#flows + 1] = flow end
   flows.origin = rowFlow
+  local stripPool
+  if rightPairs or anchor and anchor.faMissingStrip and (anchor.faMissingStrip.live or anchor.faMissingStrip.timer) then stripPool=Display.ArrangeRightPairs(group,flows,anchor) end
+  local timeTail
+  if anchor and (anchor.faTimeTail or g == GROWTH.RIGHT and flows[2] and flows[#flows].remain
+      or g == GROWTH.CENTER_HORIZONTAL and flows[2] and flows[1].remain and flows[2].remain) then
+    timeTail = Display.PrepareTimeTail(anchor,group,flows,g)
+  end
+  if stripPool and stripPool.live and timeTail and g == GROWTH.RIGHT then
+    Display.TryCombinedStrip(stripPool,timeTail,flows,group)
+  end
   if g == GROWTH.CENTER_HORIZONTAL and (owned or not CenterPair(group, flows, rowFlow)) then
     for _, flow in ipairs(flows) do
       if flow.centerMember and not Display.ReleaseCenterMember(flow) then afterCombat[group] = true end
@@ -5399,6 +7012,7 @@ function Display.RechainFlow(group, exitFrames)
     local crossX, crossY = CrossOffset(group, g, g.sign[1] ~= 0 and rowHeight or rowWidth)
     snapX, snapY = snapX + crossX, snapY + crossY
   end
+  if pool and (pool.live or pool.owed) and not flows[1] then Display.ReleaseShadowPool(pool) end
   if g.shadow and flows[1] then
     local firstRegion = flows[1].region
     local spacing = Display.FlowSpacing(group, firstRegion, 0) - 0
@@ -5448,6 +7062,13 @@ function Display.RechainFlow(group, exitFrames)
           -- 1.2.7 review: a clear followed by a record-satisfied Place left the live layout anchorless)
           if not (shadowEnd and Repoint(start, g.shadow.start, shadowEnd[1], shadowEnd[2], shadowEnd[3], shadowEnd[4])) then
             local placed = Repoint(start, g.shadow.start, rowFrame, rowPoint, shadowX, shadowY)
+            -- A refused origin may still point to the old predecessor.
+            -- Return the row to its original readers before moving followers.
+            if not placed and timeTail and timeTail.live and not RestrictedNow() then
+              timeTail.failed = true
+              Display.LeaveTimeTail(timeTail)
+              return Display.RechainFlow(group,exitFrames)
+            end
             if not placed and Display.BuildReport then
               Display.BuildReport(("%s's shadow start could not be placed: %s"):format(tostring(FlowData(flow) and FlowData(flow).id), tostring(start.faPlaceError)))
             end
@@ -5456,6 +7077,18 @@ function Display.RechainFlow(group, exitFrames)
           if ok then shadowEnd = chained end
         end
       end
+    end
+    if anchor and shadowEnd and CanJoinTail(group) and flows[#flows].shadowKind == "list"
+        and flows[#flows].shadowList and shadowEnd[1] == flows[#flows].shadowList[1] then
+      local ok, ending = pcall(MeasuredTail, anchor, group, flows)
+      if not ok and anchor.faMeasuredTail then
+        Display.ReleaseShadowPool(anchor.faMeasuredTail)
+      elseif ending then
+        anchor.faMeasuredTail.fallback = shadowEnd
+        shadowEnd = ending
+      end
+    elseif pool and (pool.live or pool.owed) then
+      Display.ReleaseShadowPool(pool)
     end
     if shadowEnd then
       -- Whole units only (see the shadow sizes): the row starts a whole number
@@ -5644,6 +7277,20 @@ function Display.RechainFlow(group, exitFrames)
         flow.startPlaced = true
       end
       previous = flow
+    end
+  end
+  if stripPool and not Display.CommitMissingStrip(stripPool) then
+    return Display.RechainFlow(group,exitFrames)
+  end
+  if timeTail and not Display.CommitTimeTail(timeTail,flows) then
+    return Display.RechainFlow(group,exitFrames)
+  end
+  if anchor and anchor.faMeasuredTail and anchor.faMeasuredTail.live then
+    local shared = anchor.faMeasuredTail
+    local ok = pcall(PopupTail, shared, anchor)
+    if not ok and shared.popup then
+      shared.popup.failed = true
+      Display.StopPopup(shared.popup)
     end
   end
   Display.UpdateFlowClip(group, flows, g)

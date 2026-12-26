@@ -300,6 +300,9 @@ local lockedUnits = setmetatable({}, {__mode = "k"})
 -- keeps its meaning for refusals that concern the whole display (geometry,
 -- erasers, status, a full refresh).
 local pendingTokens = setmetatable({}, {__mode = "k"})
+-- A frame callback can queue the same token again during its own repair.
+-- Store a sequence number instead of a flag. No new tables per refresh.
+Display.refreshTokenSerial = 0
 local pendingSounds = {}
 local activeRegions = {}
 local plateObservers, plateNameObservers
@@ -1879,6 +1882,7 @@ function Display.QuietAuxiliaryList(container, shadow)
 end
 
 local function QuietInstance(region, instance)
+  if instance.timeTail then Display.LeaveTimeTail(instance.timeTail,region,instance) end
   local locked = false
   -- ForeverAuras 1.2.1 (dev.115): a quieted record's own glow binding (SecretAuraSingle.lua, the timed
   -- chain's glow) stops with it; a refused disable keeps the owner for the next attempt
@@ -1948,6 +1952,7 @@ local function QuietInstance(region, instance)
     local shadow = instance[key]
     if shadow and not Display.QuietAuxiliaryList(shadow, true) then locked = true end
   end
+  if instance.unitGlow then instance.unitGlow.playerGUID = nil end
   local glow = instance.unitGlow and instance.unitGlow.container
   if glow and not Display.QuietAuxiliaryList(glow) then locked = true end
   -- RefreshSingle checks the Missing list, clip and active followers as it
@@ -2013,12 +2018,14 @@ function Display.HideUnitGlows(region)
   local owed, locked = lockedHide[region], false
   lockedHide[region] = true
   for _, instance in ipairs(native.instances) do
+    if instance.unitGlow then instance.unitGlow.playerGUID = nil end
     if instance.unitGlow and not Display.QuietAuxiliaryList(instance.unitGlow.container) then locked = true end
   end
   if not (locked or owed) then lockedHide[region] = nil end
 end
 
 function Display.Release(region)
+  if region.faTimeTailMember then Display.LeaveTimeTail(region.faTimeTailMember,region) end
   if region.faFrameReader and Display.KeepFrameBinding(region) then return end
   local failedLists = Display.failedPermanentLists
   if failedLists and type(failedLists) == "table" then failedLists[region] = nil end
@@ -2026,6 +2033,9 @@ function Display.Release(region)
   if region.blizzardAuraDisplay and region.blizzardAuraDisplay.groupResultOwned then
     Display.StopGroupResultRoster(region)
   end
+  local popupSlot = region.blizzardAuraDisplay and region.blizzardAuraDisplay.instances
+    and region.blizzardAuraDisplay.instances[1]
+  if popupSlot and popupSlot.popup then Display.StopPopup(popupSlot.popup, popupSlot) end
   if Display.SharedRowRelease then Display.SharedRowRelease(region) end
   if Display.CancelHeldCentreBuild then Display.CancelHeldCentreBuild(region) end
   Display.ReleaseAuraLearning(region)
@@ -2548,6 +2558,7 @@ end
 
 local function ConfigureUnitGlow(instance, region, data)
   local native = instance.unitGlow
+  if native then native.playerGUID = nil end
   if data.anchorFrameType ~= "UNITFRAME" or not data.blizzardAuraDisplay.unitGlow then
     if native then native.container:SetEnabled(false); native.container:Hide() end
     return
@@ -2555,6 +2566,8 @@ local function ConfigureUnitGlow(instance, region, data)
   local trigger = Display.GetTrigger(data)
   if not native then
     native = {container = CreateFrame("AuraContainer", nil, region, "CustomAuraContainerTemplate")}
+    -- ForeverAuras: takes its turn when a fight starts or ends (SecretAuraTurns.lua).
+    if Private.BlizzardAuraDisplay.TrackTurns then Private.BlizzardAuraDisplay.TrackTurns(native.container) end
     Display.NoteAllocation(region, native.container)
     instance.unitGlow = native
     native.container:SetEnabled(false)
@@ -2936,11 +2949,18 @@ local function BuildButton(container, button, withBox, carrierFlow, inFlow, memb
   -- and their artwork hangs from the button itself (Display.Box falls back to
   -- it): no extra frame per button outside a Grid. Made here, inside the
   -- client's initializeFrame, never later under restrictions.
+  -- The shared tracker already uses an icon-sized box for every button.
+  -- Keep the original icon ancestry by making that box the base under the
+  -- clip. Layout.Mark anchors the box to the clip after initialization.
+  local trackerBox = memberMark and withBox and not carrierFlow
+  if trackerBox then
+    native.gateClip = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
+  end
   if withBox then
     -- ForeverAuras (dev.77): the box opts out of untrusted layout scripts
     -- like the clip and the chain's frames (a Centered row hangs it, through
     -- the chain, from the shadows' end: a secret-sized container)
-    native.box = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
+    native.box = CreateFrame("Frame", nil, native.gateClip or button, "DisableUntrustedLayoutScriptsTemplate")
     if carrierFlow and carrierFlow.growth and carrierFlow.startSize then
       -- A restricted carrier placement can replace this same corner in place.
       -- Keep the artwork at the button's configured size and position until it succeeds.
@@ -2961,9 +2981,14 @@ local function BuildButton(container, button, withBox, carrierFlow, inFlow, memb
   -- Gate clip (Total Duration, Remaining Time, Stack Count): created before
   -- any element on every display type (StyleDurationGate). It does not
   -- clip while no gate is used.
-  native.gateClip = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
+  if not trackerBox then
+    native.gateClip = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
+  end
   Display.ClipChildren(native.gateClip)
-  native.gateClip:SetAllPoints(box)
+  native.gateClip:SetAllPoints(trackerBox and button or box)
+  if trackerBox then
+    native.elementFrames = {sharedBase = box}
+  end
   if memberMark then
     native.memberMarkHolder = CreateFrame("Frame", nil, button, "DisableUntrustedLayoutScriptsTemplate")
     native.memberMarkHolder:EnableMouse(false)
@@ -3040,9 +3065,21 @@ Display.BuildNativeButton = BuildButton
 -- group: a group is built as a batch of buttons the client sizes and lays
 -- out, a slot is one button placed by this file (Layout), so the container
 -- is cheaper to build and to re-read. Lists, gated displays (which stack
--- candidates) and Modern Aura Group containers keep the group.
+-- candidates) and rows that use native list geometry keep the group.
 local function WantsSlot(data, inFlow, container)
-  return not inFlow and container.AddAuraSlot ~= nil and Display.MaxAuras(data) == 1
+  if inFlow then
+    -- A right-growing player Missing icon switches its main list off.
+    -- Its separate presence helper still places the next member, even
+    -- when sharing is unavailable. Avoid building ten unused icons.
+    local trigger = Display.GetTrigger(data)
+    if data.regionType ~= "icon" or not trigger or trigger.unit ~= "player"
+      or trigger.debuffType ~= "HELPFUL" or Display.ShowOn(trigger) ~= "showOnMissing"
+      or not Display.UsesSpellList(trigger) then return false end
+    local group = Display.FlowGroup(data)
+    if not group or Display.FlowGrowthKey(group) ~= "RIGHT" or Display.FlowGroupOwned(group)
+      or Display.FlowFrameMode(data) or Display.FlowGrid(group) or Display.MergesAcross(group) then return false end
+  end
+  return container.AddAuraSlot ~= nil and Display.MaxAuras(data) == 1
     and (not (data.regionType == "aurabar" and Display.MemberBarLayout and Display.MemberBarLayout(data))
       or Display.DurationGate(data, Display.GetSavedTrigger(data)) == 0)
     and not Display.ScreenMemberMissing(data, Display.GetTrigger(data))
@@ -3050,6 +3087,9 @@ end
 Display.WantsSlot = WantsSlot
 
 function Display.SlotModeChanged(first, data, wantsFlow)
+  -- Keep a row's existing group on edits. A slot is only a saving on a
+  -- fresh build. When an edit needs list geometry again, replace it once.
+  if wantsFlow and not first.slotMain then return false end
   local wantsSlot = WantsSlot(data, wantsFlow, first.container)
   if first.slotFallback then
     if wantsSlot then return false end
@@ -3343,6 +3383,14 @@ function CreateBody(display, container, inFlow, region, data)
       display.creating = nil
       return display
     end
+    -- A slot can be registered even if its initializer made no artwork.
+    -- Park it before falling back to a group. A refused disable leaves
+    -- the whole container with the normal failed-construction cleanup.
+    if inFlow then
+      local registered = ok or container:GetAuraSlotFrame("Auras")
+      if issecretvalue(registered) then error("Slot registration unavailable") end
+      if registered then container:SetAuraSlotEnabled("Auras", false) end
+    end
     -- A refusal before initialization leaves no slot to repair. Reuse
     -- the one-result group on edits. Restricted or partial builds keep
     -- their normal retry, as do explicit fresh builds.
@@ -3412,7 +3460,45 @@ end
 
 local unitFrameGlowSizes = setmetatable({}, {__mode = "k"})
 
-local function AnchorUnitGlow(container, frame)
+-- A discovery pass or a placement-only retry must confirm the binding
+-- before reusing an active glow. Explicit content repairs stay immediate.
+function Display.GlowPlacementActive(container, expectedParent)
+  if expectedParent then
+    local live = container:IsVisible()
+    local parent = container:GetParent()
+    if issecretvalue(live) or not live or issecretvalue(parent) or parent ~= expectedParent then return false end
+  end
+  local shown, enabled = container:IsShown(), container:IsEnabled()
+  return not issecretvalue(shown) and not issecretvalue(enabled) and shown and enabled
+end
+
+function Display.GlowPlacementGUID(unit, cache)
+  if not unit or not UnitGUID then return false end
+  if cache and cache[unit] ~= nil then return cache[unit] end
+  local ok, value = pcall(UnitGUID, unit)
+  local guid = ok and not issecretvalue(value) and type(value) == "string" and value ~= "" and value or false
+  if cache then cache[unit] = guid end
+  return guid
+end
+
+-- These are our public, explicitly written anchor offsets. Never sample
+-- the size, position or assignment of a button controlled by an aura.
+do
+local function SameGlowPoint(container, index, anchor, frame, x, y)
+  local p, parent, rel, dx, dy = container:GetPoint(index)
+  return not (issecretvalue(p) or issecretvalue(parent) or issecretvalue(rel) or issecretvalue(dx) or issecretvalue(dy))
+    and p == anchor and parent == frame and rel == anchor and dx == x and dy == y
+end
+
+function Display.SameGlowBounds(container, frame, x, y)
+  local count = container:GetNumPoints()
+  return not issecretvalue(count) and count == 2
+    and SameGlowPoint(container, 1, "TOPLEFT", frame, -x, y)
+    and SameGlowPoint(container, 2, "BOTTOMRIGHT", frame, x, -y)
+end
+end
+
+local function AnchorUnitGlow(container, frame, stable)
   local size = unitFrameGlowSizes[frame]
   if not size then
     size = {x = 0, y = 0}
@@ -3425,6 +3511,14 @@ local function AnchorUnitGlow(container, frame)
     -- looping Scale animation. Keep the last public margins if layout is secret.
     size.x, size.y = width * 0.2, height * 0.2
   end
+  if stable then
+    local ok, matches = pcall(Display.SameGlowBounds, container, frame, size.x, size.y)
+    if ok and matches then
+      if Private.hitchCompactCounts then Private.HitchCount("glow placement reused") end
+      return
+    end
+  end
+  container:ClearAllPoints()
   container:SetPoint("TOPLEFT", frame, "TOPLEFT", -size.x, size.y)
   container:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", size.x, -size.y)
 end
@@ -3586,9 +3680,11 @@ end
 
 -- unitChanged: the token may now name another unit. Every active part of
 -- the display must request content for that unit while retaining its layout.
-local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices, unitFramesByToken, rosterRead, memberIndex, repairs)
+local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plateIndices, unitFramesByToken, rosterRead, memberIndex, repairs, worldRefresh, placementRetry)
   local native = region.blizzardAuraDisplay
   if not native or not native.active then return end
+  -- A placement can reuse live content. Only an explicit refresh owns earlier requests.
+  local through = unitChanged and Display.refreshTokenSerial or 0
   -- Never lose a content retry if a later update fails before visiting
   -- the first protected member (or if an earlier placement is still owed).
   if (lockedUnits[region] == "placement" or type(lockedUnits[region]) == "table")
@@ -3662,8 +3758,18 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   local tokenSet = type(changedUnit) == "table" and changedUnit or nil
   local owed = pendingTokens[region]
   local fullPass = not changedUnit and not removedUnit
+  -- Plain Smart Group icons can also defer a pure placement. Only a
+  -- continuously visible icon with a known glow owner can use that path.
+  local directGlow = (placementRetry or unitFramesByToken) and frameMode ~= "UNITFRAME"
+    and trigger.unit == "group" and data.regionType == "icon" and data.anchorFrameType == "UNITFRAME"
+    and settings and settings.unitGlow == true and not fields and not Display.FlowGroup(data)
+    and Display.FlashLength(data) == 0
+  if placementRetry and not directGlow and frameMode ~= "UNITFRAME" then
+    -- A direct display may have changed while waiting for a safe placement.
+    placementRetry, unitChanged = false, true
+  end
   local placementOnly = unitFramesByToken and fullPass and not unitChanged and not owed
-    and frameMode == "UNITFRAME" and groupModes[trigger.unit] and not pending[region] and not lockedHide[region]
+    and (frameMode == "UNITFRAME" or directGlow) and groupModes[trigger.unit] and not pending[region] and not lockedHide[region]
     and not native.applying and not native.instanceQueue and InCombatLockdown() and not IsPreview()
   local selected = 0
   if counting then
@@ -3692,6 +3798,8 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- A failed group retirement is awaiting a fresh ordinary pool.
     elseif changedUnit and not (tokenSet and unit ~= nil and tokenSet[unit] or unit == changedUnit) then
       -- not selected: nothing is asked of this instance
+    elseif instance.timeTail and Display.KeepTimeTail(instance, region, unit, unitChanged, IsPreview() or editorRetaining, worldRefresh) then
+      selected = selected + 1
     elseif instance.recipientRetry and Restricted() then
       -- A member label was refused. Do not re-enable this same host in
       -- the unit refresh that follows the name event.
@@ -3704,11 +3812,15 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- whole region as before.
       if changedUnit then
         if unit ~= nil then
-          owed = owed or {}
-          pendingTokens[region] = owed
-          owed[unit] = true
+          local queued = pendingTokens[region] or {}
+          pendingTokens[region] = queued
+          Display.refreshTokenSerial = Display.refreshTokenSerial + 1
+          queued[unit] = Display.refreshTokenSerial
         end
       elseif placementOnly and not inaccessible and instance.visible and instance.boundUnit == unit
+        and (not directGlow or (unit and instance.unitGlow and instance.unitGlow.wanted
+          and instance.unitGlow.playerGUID and instance.unitGlow.boundUnit == unit
+          and not instance.single and not instance.popup and not instance.retryRaidParent))
         and container.faEnabled == true and container.faPending == nil
         and not instance.retainedMuted and not instance.previewMuted then
         -- Discovery and resize ask for placement only. Retry that same pass after
@@ -3760,7 +3872,25 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       local anchorFrame
       if unit then
         if unitFrames then
-          anchorFrame = Display.ResolveUnitFrame(unit, unitFramesByToken)
+          if repairs and unitFramesByToken and unitFramesByToken.checkParents then
+            local ok, old = pcall(Display.RepairFrameParent, instance, unit)
+            if ok and old then
+              unitFramesByToken.checkParents[unit] = old
+              anchorFrame = old
+            end
+          end
+          local known = unitFramesByToken and unitFramesByToken.knownParents
+          if known and not unitFramesByToken[unit] and known[unit] and instance.visible
+            and instance.anchored and instance.boundUnit == unit and instance.anchoredTo == known[unit]
+            and not instance.retainedMuted and not instance.previewMuted and not instance.retryRaidParent
+            and not known[unit]:IsForbidden() and not Restricted() then
+            local ok, token = pcall(SecureButton_GetUnit, known[unit])
+            if ok and not issecretvalue(token) and token == unit then
+              -- As for a normal lookup, cache a winner only once it is used.
+              unitFramesByToken[unit] = known[unit]
+            end
+          end
+          anchorFrame = anchorFrame or Display.ResolveUnitFrame(unit, unitFramesByToken)
         elseif nameplates and unit ~= removedUnit then
           -- ForeverAuras: the plate's visible bar, as the flow groups use (SecretAuraFlow.lua, NameplateAnchor).
           anchorFrame = Display.NameplateAnchor and Display.NameplateAnchor(unit) or C_NamePlate.GetNamePlateForUnit(unit)
@@ -3828,15 +3958,34 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- unitChanged alone does not force this refresh: enabling and refreshing
       -- every aura slot on each target change was a visible stutter; a kept
       -- token's slot is re-read in place instead (below).
+      local popup = instance.popup
+      if popup and (not shown or muted or unit ~= "player" or popup.live ~= true
+          or not popup.host.faEnabled or instance.retainedMuted or instance.previewMuted) then
+        Display.StopPopup(popup, not shown and instance or nil)
+        popup = nil
+      end
       local oldParent = container:GetParent()
       local unchanged = instance.boundUnit == unit and (oldParent == parent or instance.retainedMuted)
-        and container.faEnabled == true and (instance.visible == true or instance.retainedMuted or instance.previewMuted)
+        and (popup or container.faEnabled == true) and (instance.visible == true or instance.retainedMuted or instance.previewMuted)
         and not removedUnit and (not changedUnit or memberIndex ~= nil)
       local reanchor = not unchanged or instance.anchoredTo ~= (anchorFrame or region) or not instance.anchored
         or instance.frameSlot ~= frameSlot
       -- The discovery pass still visits and places every frame. Only
       -- neighbours with unchanged bindings can skip a forced content reread.
       local unitChanged = unitChanged or (repairs and (repairs[index] or reanchor or not unchanged)) and true
+      if placementRetry and (directGlow or (instance.unitGlow and settings.unitGlow and trigger.unit == "group"))
+        and not unitChanged then
+        local glow = instance.unitGlow
+        if reanchor or not shown or muted or not glow or not glow.wanted or Display.FlashLength(data) > 0
+          or glow.boundUnit ~= unit or not glow.playerGUID or instance.retryRaidParent
+          or container.faPending ~= nil or instance.single or instance.popup or IsPreview()
+          or Display.GlowPlacementGUID(unit) ~= glow.playerGUID then
+          unitChanged = true
+        else
+          local ok, active = pcall(Display.GlowPlacementActive, container, parent)
+          if not ok or not active then unitChanged = true end
+        end
+      end
       local guid
       if rosterRead and shown and not muted and not instance.retainedMuted and not instance.previewMuted and not lockedUnits[region]
         and (rosterRead.record or (not reanchor and rosterRead.completed[instance])) then
@@ -4037,12 +4186,21 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- A live show takes the normal path; a still-hidden instance is retried
       -- with its current binding when restrictions lift.
       local deferQuiet = not shown and lockedHide[region] and Restricted()
-      if deferQuiet then lockedUnits[region] = true
+      if popup then
+        if unitChanged then
+          local now = GetTime()
+          if popup.lastRefresh ~= now then
+            local accepted, refused = Display.RequestBoundAuraRefresh(popup.host, "player", unit, true, true)
+            if refused > 0 then lockedUnits[region] = true end
+            if accepted > 0 then popup.lastRefresh = now end
+          end
+        end
+      elseif deferQuiet then lockedUnits[region] = true
       elseif container:IsShown() ~= shown then container:SetShown(shown) end
       -- Enabled only when the state changes: a hidden display's container is
       -- already disabled when its unit events are handled, and a shown one
       -- that kept unit, parent and anchors needs no full refresh.
-      if not deferQuiet and (container.faEnabled ~= shown or (shown and not unchanged and not movedLive)) then
+      if not popup and not deferQuiet and (container.faEnabled ~= shown or (shown and not unchanged and not movedLive)) then
         -- (dev.91) said with "/fa cells debug on" for a chained member: the write that resets the list's buttons
         if instance.chained and Display.BuildReporting and Display.BuildReporting() then
           CombatBuildReport(("%s: list %s (enabled %s -> %s, unchanged %s: unit %s/%s, parent %s, visible %s, removed %s, changed %s, preview %s, muted %s)"):format(tostring(data.id),
@@ -4057,7 +4215,9 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
           if counting then Private.HitchCount("UpdateAllAuras: " .. tostring(data.id)) end   -- (1.3.6-dev.17, diagnostic)
         end
         if unitChanged and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: container %s (unit %s)"):format(tostring(data.id), shown and "enabled and re-read" or "disabled", tostring(unit))) end
-      elseif shown and (unitChanged or movedLive) then
+      elseif not popup and shown and (unitChanged or movedLive) and not (repairs and repairs[index]
+        and unchanged and not reanchor and not movedLive
+        and Display.DisabledReminderMain(instance, unit, repairs[index])) then
         Private.HitchCount("units refresh: re-read in place")
         if Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: list re-read in place (unit changed; unit %s, bound %s)"):format(tostring(data.id), tostring(unit), tostring(instance.boundUnit))) end
         -- A new unit behind a kept token: the client only re-reads a container
@@ -4098,7 +4258,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- changed: left alone, it kept the previous target's state (the Missing
       -- look stayed closed after de-targeting, and flickered on re-targeting).
       Private.StartProfileSystem("aura (modern) - units: single")
-      local singleReady, singleRetry = Display.RefreshSingle(instance, unit, shown and not muted, unitChanged or not unchanged)
+      local singleReady, singleRetry = Display.RefreshSingle(instance, unit, shown and not muted, unitChanged or not unchanged, worldRefresh)
       Private.StopProfileSystem("aura (modern) - units: single")
       -- So does a centred Modern Aura Group's half-size shadow.
       Private.StartProfileSystem("aura (modern) - units: shadow")
@@ -4148,23 +4308,63 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
           and settings.unitGlow == true and Display.UnitEligible(trigger, unit)
         local glowShown = glowWanted and not UnitIgnored(trigger, unit)
         local glowParent = frame or region
+        local finder = unitFramesByToken and unitFramesByToken.glowPlacementGUIDs
+        local previous = instance.unitGlow.playerGUID
+        local player = not placementRetry and glowShown and trigger.unit == "group"
+          and (guid == nil and Display.GlowPlacementGUID(unit, finder) or guid) or false
+        local current = (finder and player and previous == player or placementRetry and previous)
+          and fullPass and unchanged and not unitChanged and not movedLive and not reanchor
+          and not owed and not pending[region] and not lockedUnits[region] and not lockedHide[region]
+          and not native.applying and not native.instanceQueue and not instance.previewMuted and not instance.retainedMuted
+          and instance.unitGlow.boundUnit == unit and instance.unitGlow.wanted
+          and glowContainer:GetParent() == glowParent and (placementRetry or Display.GlowPlacementActive(glowContainer))
+        instance.unitGlow.playerGUID = nil
         if instance.unitGlow.boundUnit ~= unit or glowContainer:GetParent() ~= glowParent then
           glowContainer:SetEnabled(false)
           if unit then glowContainer:SetUnit(unit) end
           instance.unitGlow.boundUnit = unit
           if glowContainer:GetParent() ~= glowParent then glowContainer:SetParent(glowParent) end
         end
-        glowContainer:ClearAllPoints()
-        if frame then AnchorUnitGlow(glowContainer, frame) else glowContainer:SetAllPoints(glowParent) end
+        if frame then
+          AnchorUnitGlow(glowContainer, frame, current and not placementRetry)
+        else
+          glowContainer:ClearAllPoints()
+          glowContainer:SetAllPoints(glowParent)
+        end
         if Changed(glowContainer:GetFrameStrata(), glowParent:GetFrameStrata()) then glowContainer:SetFrameStrata(glowParent:GetFrameStrata()) end
         local glowLevel = glowParent:GetFrameLevel() + unitGlowFrameLevel
         if Changed(glowContainer:GetFrameLevel(), glowLevel) then glowContainer:SetFrameLevel(glowLevel) end
         -- Remembered without the status part, so a death or disconnect can
         -- toggle the glow from the status events without a full refresh.
         instance.unitGlow.wanted = glowWanted == true
-        glowContainer:SetShown(glowShown)
-        glowContainer:SetEnabled(glowShown)
-        if glowShown then glowContainer:UpdateAllAuras() end
+        if placementRetry then
+          -- Only deferred geometry qualifies. Verify identity after the
+          -- anchor writes, without reusing a value from another display.
+          player = glowShown and trigger.unit == "group" and Display.GlowPlacementGUID(unit) or false
+          if trigger.unit == "group" and settings.unitGlow and not unitChanged and shown
+            and previous and (not player or player ~= previous) then
+            -- Placement callbacks can change the occupant after the icon
+            -- check above. Refresh that icon as well as its glow.
+            if Display.RequestBoundAuraRefresh(container, instance.boundUnit, unit, shown, true) == 0 then
+              lockedUnits[region] = true
+            end
+          end
+          if current and player == previous then
+            local ok, active = pcall(Display.GlowPlacementActive, glowContainer, glowParent)
+            current = ok and active
+          else
+            current = false
+          end
+        end
+        if not current or not placementRetry and not Display.GlowPlacementActive(glowContainer) then
+          glowContainer:SetShown(glowShown)
+          glowContainer:SetEnabled(glowShown)
+        end
+        if glowShown and not current then
+          glowContainer:UpdateAllAuras()
+          if Private.hitchCompactCounts then Private.HitchCount("unit glow returned") end
+        end
+        instance.unitGlow.playerGUID = player
       end
       Private.StopProfileSystem("aura (modern) - units: glow")
       if rosterRead and rosterRead.record and guid and container.faEnabled == true and container.faPending == nil
@@ -4174,7 +4374,7 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- ForeverAuras (1.3.6-dev.12): this token's work ran to the end (a write
       -- it refused above became whole-region debt, lockedUnits), so an entry
       -- owed for it from an earlier refused pass is retired now, not before.
-      if owed and unit ~= nil and owed[unit] then
+      if owed and unit ~= nil and owed[unit] and owed[unit] <= through and pendingTokens[region] == owed then
         owed[unit] = nil
         if next(owed) == nil then pendingTokens[region] = nil; owed = nil end
       end
@@ -4196,9 +4396,16 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     end
     if index == plateIndex then break end
   end
-  -- (1.3.6-dev.12) a full pass has now covered every token: what it could not do
-  -- is whole-region debt, so nothing stays separately owed.
-  if fullPass and pendingTokens[region] then pendingTokens[region] = nil end
+  -- A full pass covers earlier tokens, including members that went away.
+  -- Do not acknowledge a newer refusal from a nested placement or binding.
+  if fullPass and owed and through > 0 and pendingTokens[region] == owed then
+    if Display.refreshTokenSerial ~= through then
+      for token, serial in pairs(owed) do
+        if serial <= through then owed[token] = nil end
+      end
+    end
+    if Display.refreshTokenSerial == through or not next(owed) then pendingTokens[region] = nil end
+  end
   if counting then Private.HitchCount("units refresh: instances visited", selected) end
   -- A healthy activation reuses prepared records, so their private glow
   -- bindings must resume without restyling or resetting native assignments.
@@ -4366,6 +4573,27 @@ end
 if CompactUnitFrame_SetUnit then hooksecurefunc("CompactUnitFrame_SetUnit", function(_, unit) QueueUnitFrameRescan(unit) end) end
 if UnitFrame_SetUnit then hooksecurefunc("UnitFrame_SetUnit", function(_, unit) QueueUnitFrameRescan(unit) end) end
 
+-- A clip/spare denial still owes a refresh of the tracker that supplies
+-- the reminder. The main list on a Missing-only display draws nothing.
+-- Skip its separate request only while the same client group is still
+-- disabled and has no other slots. RefreshSingle below still runs with
+-- force, including its normal binding and placement corrections.
+function Display.DisabledReminderMain(instance, unit, saved)
+  local single, container = instance.single, instance.container
+  local m = single and single.missing
+  if instance ~= saved.instance or unit ~= saved.unit or instance.slotMain or instance.frameSelectors
+    or instance.centerLead or instance.chained or instance.unitGlow or instance.frameLeadOff
+    or not m or m ~= saved.missing or not m.active or m.sharedReminder ~= saved.reader
+    or m.boundUnit ~= unit or m.restoreReader ~= nil or not Display.FrameReminderLive(m)
+    or not single.listDisabled or single.listEnabledApplied ~= false
+    or single.listEnabledOn ~= container or single.slots and next(single.slots)
+    or container.faPending ~= nil or instance.previewMuted or instance.retainedMuted then
+    return false
+  end
+  local ok, enabled = pcall(container.IsAuraGroupEnabled, container, "Auras")
+  return ok and not issecretvalue(enabled) and enabled == false
+end
+
 -- Validate only the affected borrowed readers, once, before the normal
 -- unlock pass. Any unexpected provider failure retains the full retry.
 function Display.CanRepairFrameMembers(native, repairs)
@@ -4386,11 +4614,104 @@ function Display.CanRepairFrameMembers(native, repairs)
   return true
 end
 
+-- On a borrowed-reader retry, two full provider searches per member used
+-- to find the same raid parent. Keep a known exact binding provisionally.
+-- The final row pass still resolves the real winner for every unit. Any
+-- missing, replaced or unverified result triggers normal binding again
+-- within this dispatch. Never carry a candidate to the next event.
+function Display.RepairFrameParent(instance, unit)
+  local current = instance.anchoredTo
+  local m = instance.single and instance.single.missing
+  if issecretvalue(unit) or type(unit) ~= "string" or not unit:match("^raid%d+$")
+    or not m or not m.active or not m.sharedReminder or m.boundUnit ~= unit or m.restoreReader ~= nil
+    or not instance.visible or not instance.anchored or instance.boundUnit ~= unit
+    or instance.retainedMuted or instance.previewMuted or instance.recipientRetry or instance.retryRaidParent
+    or instance.flowShadowActive or instance.flowMeasureActive or instance.frameSelectors or instance.unitGlow
+    or not instance.container.faEnabled or instance.container.faPending ~= nil
+    or not current or current:IsForbidden() or not Display.FrameReminderLive(m) then return end
+  local exists = UnitExists(unit)
+  if issecretvalue(exists) or not exists then return end
+  local parent = instance.container:GetParent()
+  if issecretvalue(parent) or parent ~= current then return end
+  local token = SecureButton_GetUnit(current)
+  if not issecretvalue(token) and token == unit then return current end
+end
+
+-- A raid of deferred glows otherwise searches all provider buttons for
+-- each member at unlock. Validate winners for this display together. The
+-- regular binding pass still checks each live token before using a parent.
+function Display.GlowRetryParents(region)
+  local native = region.blizzardAuraDisplay
+  local data = native.data
+  local trigger = Display.GetSavedTrigger(data)
+  if not trigger or trigger.unit ~= "group" or data.regionType ~= "icon"
+    or not data.blizzardAuraDisplay or not data.blizzardAuraDisplay.unitGlow
+    or not SecureButton_GetUnit or Restricted() or IsPreview() or not IsInRaid() then return end
+  local finder = LibStub and LibStub("LibGetFrame-1.0", true)
+  local original = finder and finder.GetUnitFrame
+  local confirm = finder and finder.ForeverAurasConfirmRaidParents
+  if type(confirm) ~= "function" or WeakAuras.GetUnitFrame ~= original then return end
+  local parents, count = {}, 0
+  for _, item in ipairs(native.instances) do
+    if item.visible then
+      local unit, parent = item.boundUnit, item.anchoredTo
+      if issecretvalue(unit) or type(unit) ~= "string" or not unit:match("^raid%d+$")
+        or not item.anchored or not parent or parent == region or parents[unit]
+        or not item.unitGlow or item.retainedMuted or item.previewMuted or item.retryRaidParent then return end
+      parents[unit], count = parent, count + 1
+    end
+  end
+  if count < 3 then return end
+  local valid = confirm(parents)
+  if not issecretvalue(valid) and valid == true and finder.GetUnitFrame == original
+    and WeakAuras.GetUnitFrame == original and finder.ForeverAurasConfirmRaidParents == confirm then
+    return parents, finder, original, confirm, count
+  end
+end
+
+function Display.PlaceGlowRetry(region, lookup)
+  local native = region.blizzardAuraDisplay
+  local ok, parents, finder, original, confirm, count = pcall(Display.GlowRetryParents, region)
+  if ok and parents then
+    local probe = {knownParents = parents, recheckBindings = true, deferUnitRows = lookup and {}}
+    RefreshUnits(region, nil, nil, false, nil, probe, nil, nil, nil, nil, true)
+    if region.blizzardAuraDisplay ~= native or not native.active then return end
+    -- Reassignment or a higher-priority provider can arrive during a
+    -- placement callback. Verify the frames actually used as well as the
+    -- final winners. Leave all deferred content to its existing owner.
+    local read, same = pcall(confirm, parents)
+    if read and not issecretvalue(same) and same == true and finder.GetUnitFrame == original
+      and WeakAuras.GetUnitFrame == original and finder.ForeverAurasConfirmRaidParents == confirm then
+      for _, item in ipairs(native.instances) do
+        if item.visible then
+          local unit = item.boundUnit
+          if issecretvalue(unit) or not parents[unit] or parents[unit] ~= item.anchoredTo then
+            same = false
+            break
+          end
+          count = count - 1
+        end
+      end
+      if same and count == 0 then
+        if probe.deferUnitRows then
+          for group, n in pairs(probe.deferUnitRows) do
+            lookup.deferUnitRows[group] = (lookup.deferUnitRows[group] or 0) + n
+            lookup.glowRowParents = lookup.glowRowParents or {}
+            lookup.glowRowParents[group] = parents
+          end
+        end
+        return
+      end
+    end
+  end
+  RefreshUnits(region, nil, nil, false, nil, lookup, nil, nil, nil, nil, true)
+end
+
 -- Every live unit in a row used to be laid out again after each sibling.
 -- Keep this set on the current pass so a nested callback owns its own work.
 -- Re-evaluate the final frame binding at combat exit as the provider can
 -- replace a frame while another display is being attached.
-function Display.RefreshFramePlacement(region, force, frames, repairs)
+function Display.RefreshFramePlacement(region, force, frames, repairs, placementRetry)
   local data = region.blizzardAuraDisplay.data
   local group = Display.FlowGroup(data)
   local lookup
@@ -4409,15 +4730,67 @@ function Display.RefreshFramePlacement(region, force, frames, repairs)
   elseif frames and not frames.recheckBindings then
     lookup = frames
   end
+  if placementRetry and not force and not repairs
+    and ((not group and data.anchorFrameType == "UNITFRAME" and not lookup)
+      or (group and lookup and lookup.deferUnitRows and group.blizzardFlowFrames == "UNITFRAME")) then
+    if frames and frames.deferUnitRows then
+      if not xpcall(Display.PlaceGlowRetry, geterrorhandler(), region, lookup) then
+        frames.failedRegions = frames.failedRegions or {}
+        frames.failedRegions[region] = true
+      end
+    else
+      Display.PlaceGlowRetry(region, lookup)
+    end
+    return frames
+  end
   -- Once a row is waiting, even an unrelated display must not abort its
   -- placement. Return failed work only after the lock drain has finished.
-  if frames and frames.deferUnitRows then
-    if not xpcall(RefreshUnits, geterrorhandler(), region, nil, nil, force, nil, lookup, nil, nil, repairs) then
+  local borrowed
+  if not repairs and frames and frames.recheckBindings and not frames.deferUnitRows
+    and group and group.blizzardFlowFrames == "UNITFRAME" and group.controlledChildren
+    and not group.controlledChildren[2] and not Restricted() and IsInRaid() and not IsPreview() then
+    -- A priority takeover can replace the whole row without changing a
+    -- single button's unit token. Do not force any old binding first.
+    local finder = LibStub and LibStub("LibGetFrame-1.0", true)
+    local confirm = finder and finder.ForeverAurasConfirmRaidParents
+    if type(confirm) == "function" and WeakAuras.GetUnitFrame == finder.GetUnitFrame then
+      local known, count = {}, 0
+      for _,instance in ipairs(region.blizzardAuraDisplay.instances) do
+        local m = instance.single and instance.single.missing
+        if m and m.sharedReminder and instance.visible then
+          local unit, parent = instance.boundUnit, instance.anchoredTo
+          if issecretvalue(unit) or type(unit) ~= "string" or not unit:match("^raid%d+$")
+            or not parent or known[unit] then count = 0; break end
+          known[unit], count = parent, count + 1
+        end
+      end
+      if count >= 3 then
+        local ok, valid = pcall(confirm, known)
+        borrowed = ok and not issecretvalue(valid) and valid == true
+          and WeakAuras.GetUnitFrame == finder.GetUnitFrame and confirm == finder.ForeverAurasConfirmRaidParents
+      end
+    end
+  end
+  if (borrowed or repairs and not force) and frames and frames.recheckBindings and not frames.deferUnitRows
+    and data.anchorFrameParent ~= false and group and group.blizzardFlowFrames == "UNITFRAME"
+    and group.controlledChildren and group.controlledChildren[1] == data.id and not group.controlledChildren[2]
+    and SecureButton_GetUnit and C_AddOns and C_AddOns.IsAddOnLoaded and IsInRaid()
+    and not C_AddOns.IsAddOnLoaded("Cell") and not IsPreview() and not Restricted() then
+    local probe = {recheckBindings = true, checkParents = {}}
+    RefreshUnits(region, nil, nil, force, nil, probe, nil, nil, repairs or {}, nil, placementRetry)
+    if next(probe.checkParents) and region.blizzardAuraDisplay and region.blizzardAuraDisplay.active then
+      -- Rebind changed or unconfirmed winners now. A priority change
+      -- on a single member must not trigger a second whole-raid pass.
+      for unit in pairs(probe.checkParents) do probe.checkParents[unit] = true end
+      RefreshUnits(region, nil, probe.checkParents, true, nil, frames)
+    end
+  elseif frames and frames.deferUnitRows then
+    if not xpcall(RefreshUnits, geterrorhandler(), region, nil, nil, force, nil, lookup, nil, nil, repairs, nil, placementRetry) then
       frames.failedRegions = frames.failedRegions or {}
       frames.failedRegions[region] = true
     end
   else
-    RefreshUnits(region, nil, nil, force, nil, lookup, nil, nil, repairs)
+    RefreshUnits(region, nil, nil, force, nil, lookup, nil, nil, repairs, nil, placementRetry)
   end
   return frames
 end
@@ -4426,6 +4799,12 @@ function Display.FinishFramePlacement(frames)
   local groups = frames and frames.deferUnitRows
   if not groups then return end
   for group, count in pairs(groups) do
+    -- UnitAnchor confirms this set afresh, expires it before a point
+    -- write, and consumes it only within this group's final relink.
+    local old, confirmed = frames.checkParents, frames.confirmedParents
+    if frames.glowRowParents and frames.glowRowParents[group] then
+      frames.checkParents, frames.confirmedParents = frames.glowRowParents[group], nil
+    end
     -- A later sibling used to give a refused point another attempt.
     -- Retry only on failure, never beyond the original number of passes.
     local reported
@@ -4443,12 +4822,56 @@ function Display.FinishFramePlacement(frames)
       end
       if ok and not frames.retryUnitRow then break end
     end
+    frames.checkParents, frames.confirmedParents = old, confirmed
   end
-  frames.deferUnitRows, frames.retryUnitRow = nil, nil
+  frames.deferUnitRows, frames.retryUnitRow, frames.glowRowParents = nil, nil, nil
   if frames.failedRegions then
     for region in pairs(frames.failedRegions) do lockedUnits[region] = true end
     frames.failedRegions = nil
   end
+end
+
+-- Seed only the existing dispatch-local placement cache. A finder
+-- notification can affect a single unrelated button in a large raid.
+-- Verify the actual provider winners together, even on such a notification.
+-- Never trust the old frames after a layout callback without rechecking.
+function Display.PlacementParents(finder)
+  if Restricted() or not SecureButton_GetUnit or not finder or type(finder.ForeverAurasConfirmRaidParents) ~= "function"
+    or WeakAuras.GetUnitFrame ~= finder.GetUnitFrame or not IsInRaid()
+    or IsPreview() then return end
+  local known, count = {}, 0
+  for region in pairs(activeRegions) do
+    local native = region.blizzardAuraDisplay
+    local data = native.data
+    if native.active and not native.instanceQueue and not native.applying
+      and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME")
+      and (region:IsShown() or region.faFrameBinding) then
+      for _,item in ipairs(native.instances) do
+        local unit, parent = item.boundUnit, item.anchoredTo
+        if item.visible and item.anchored and parent and parent ~= region and not issecretvalue(unit)
+          and type(unit) == "string" and unit:match("^raid%d+$") then
+          if known[unit] and known[unit] ~= parent then return end
+          if not known[unit] then known[unit],count = parent,count+1 end
+        end
+      end
+    end
+  end
+  if count < 3 then return end
+  local verified = finder.ForeverAurasConfirmRaidParents(known)
+  if not issecretvalue(verified) and verified == true then return known,count end
+end
+
+function Display.PlaceUnitFrames(known)
+  local frames = {glowPlacementGUIDs = {}}
+  frames.knownParents = known
+  for region in pairs(activeRegions) do
+    local data = region.blizzardAuraDisplay.data
+    if (region:IsShown() or region.faFrameBinding) and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then
+      Display.RefreshFramePlacement(region, nil, frames)
+    end
+  end
+  Display.FinishFramePlacement(frames)
+  return frames
 end
 
 local unitFrameRefreshPending
@@ -4464,14 +4887,29 @@ function Display.UnitFramesChanged()
   -- LibGetFrame can report several frame changes together during a roster update.
   C_Timer.After(0, function()
     unitFrameRefreshPending = nil
-    local unitFramesByToken = {}
-    for region in pairs(activeRegions) do
-      local data = region.blizzardAuraDisplay.data
-      if (region:IsShown() or region.faFrameBinding) and (data.anchorFrameType == "UNITFRAME" or Display.FlowFrameMode(data) == "UNITFRAME") then
-        Display.RefreshFramePlacement(region, nil, unitFramesByToken)
-      end
+    local finder = LibStub and LibStub("LibGetFrame-1.0", true)
+    local original = finder and finder.GetUnitFrame
+    local confirm = finder and finder.ForeverAurasConfirmRaidParents
+    local ok, parents, count = pcall(Display.PlacementParents, finder)
+    if not ok or not parents then
+      Display.PlaceUnitFrames()
+      return
     end
-    Display.FinishFramePlacement(unitFramesByToken)
+    local placed = Display.PlaceUnitFrames(parents)
+    local valid, same = pcall(confirm, parents)
+    -- A provider can change a token and then undo the change before
+    -- final validation. Check what was actually used, including nil.
+    for unit, parent in pairs(parents) do
+      if placed[unit] ~= parent then valid = false; break end
+    end
+    if not valid or issecretvalue(same) or same ~= true or WeakAuras.GetUnitFrame ~= original
+      or finder.GetUnitFrame ~= original or finder.ForeverAurasConfirmRaidParents ~= confirm then
+      -- The provider changed during placement. Do one ordinary pass
+      -- immediately, with its own normal per-token lookups and debts.
+      Display.PlaceUnitFrames()
+    elseif Private.hitchCompactCounts then
+      Private.HitchCount("discovery parents checked", count)
+    end
   end)
 end
 
@@ -4487,6 +4925,7 @@ end
 -- the enabled state of the list is kept apart (ConfigureSingle). The key is
 -- recorded only after the writes went through.
 local function ApplyInstance(region, data, index, instance, batch)
+  if instance.timeTail then Display.LeaveTimeTail(instance.timeTail, region, nil, true) end
   instance.data = data
   -- New settings may place the container elsewhere: RefreshUnits anchors again.
   instance.anchored = nil
@@ -5706,7 +6145,13 @@ function ApplyDisplay(region, data)
       if Display.recipientNameDisplays then Display.StopDebuffRecipientNames(region) end
       Private.HitchOp("display hidden", native.data and native.data.id)   -- (1.4.6-dev.9, capture only)
       Display.HideUnitGlows(region)
-      for _, instance in ipairs(native.instances) do QuietHidden(region, instance) end
+      for _, instance in ipairs(native.instances) do
+        -- Match WatchFlowVisibility. Leave timer slots alone only for an
+        -- inherited hide. Explicit hides and unloads still retire them.
+        if not (instance.timeTail and region:IsShown() and Restricted()) then
+          QuietHidden(region, instance)
+        end
+      end
       SyncSounds(region)
       Display.RefreshGridFor(region)
     end)
@@ -6659,6 +7104,7 @@ local function SyncGlowStatus(region, instance)
   if Locked(glow.container) then glowStatusPending[region] = true; return end
   local shown = glow.wanted == true and not native.unitGlowsHidden and not instance.statusHidden
   if glow.container:IsShown() ~= shown then
+    glow.playerGUID = nil
     glow.container:SetShown(shown)
     glow.container:SetEnabled(shown)
     if shown then glow.container:UpdateAllAuras() end
@@ -7301,7 +7747,8 @@ do
       -- work remains the restriction-end drain's responsibility.
       owed = pendingTokens[region] or {}
       pendingTokens[region] = owed
-      for token in pairs(selection) do owed[token] = true end
+      Display.refreshTokenSerial = Display.refreshTokenSerial + 1
+      for token in pairs(selection) do owed[token] = Display.refreshTokenSerial end
     end
     if selection and mode == "nameplate" then
       local count, indices = 0, {}
@@ -7374,7 +7821,8 @@ do
       if selection then
         local owed = pendingTokens[region] or {}
         pendingTokens[region] = owed
-        for token in pairs(selection) do owed[token] = true end
+        Display.refreshTokenSerial = Display.refreshTokenSerial + 1
+        for token in pairs(selection) do owed[token] = Display.refreshTokenSerial end
       else lockedUnits[region] = true end
     elseif mode then
       if selection and mode ~= "nameplate" then Display.CancelPlateAdds(region) end
@@ -7630,6 +8078,64 @@ do
   end
 end
 
+-- Only a completed, quiet binding can give up an outstanding request.
+-- A refused visibility check must leave that slot owed.
+local function QuietRetryBinding(frame, main)
+  if not frame or Locked(frame) or frame.faPending ~= nil then return false end
+  if main then return frame.faEnabled == false end
+  local shown = frame:IsShown()
+  return not issecretvalue(shown) and shown == false
+end
+
+-- Hidden displays can miss a roster shrink or party/raid conversion.
+-- Match UnitTokens before any optional class, role, pet or name filters.
+-- Only revisit bindings if the ordinary targeted retry left obsolete work.
+local function RetireDepartedSlots(region, native, tokens, selection, through)
+  if region.blizzardAuraDisplay ~= native or not native.active or native.applying
+    or not native.instances or native.instanceQueue or native.groupResultOwned
+    or pending[region] or lockedHide[region] or lockedUnits[region] or Restricted() then return end
+  local trigger = Display.GetSavedTrigger(native.data)
+  local mode = trigger and trigger.unit
+  if not groupModes[mode] then return end
+  local raid = IsInRaid()
+  local raidCount = raid and GetNumGroupMembers() or 0
+  local raidOnly = raid and mode == "group"
+  local partyCount = not raidOnly and GetNumSubgroupMembers() or 0
+  local departed
+  for token, serial in pairs(tokens) do
+    if serial <= through and selection[token] and type(token) == "string" and not issecretvalue(token) then
+      local kind, index = token:match("^(%a+)([1-9]%d?)$")
+      if ((kind == "raid" or kind == "raidpet") and tonumber(index) > raidCount)
+        or ((kind == "party" or kind == "partypet") and tonumber(index) > partyCount)
+        or (raidOnly and (token == "player" or token == "pet")) then
+        departed = departed or {}
+        departed[token] = serial
+      end
+    end
+  end
+  if not departed then return end
+  -- One pass even if many members left. A live icon or glow vetoes removal.
+  for _, inst in ipairs(native.instances) do
+    local unit = inst.boundUnit
+    if departed[unit] then
+      local ok, quiet = pcall(QuietRetryBinding, inst.container, true)
+      if not ok or not quiet or inst.visible ~= false then departed[unit] = nil end
+    end
+    local glow = inst.unitGlow
+    if glow and departed[glow.boundUnit] then
+      local bound = glow.boundUnit
+      local ok, quiet = pcall(QuietRetryBinding, glow.container, false)
+      if not ok or not quiet then departed[bound] = nil end
+    end
+  end
+  -- A new owner or a newer refusal during the checks owns its own retry.
+  if pendingTokens[region] ~= tokens or region.blizzardAuraDisplay ~= native then return end
+  for token, serial in pairs(departed) do
+    if tokens[token] == serial then tokens[token] = nil end
+  end
+  if not next(tokens) then pendingTokens[region] = nil end
+end
+
 local lastRosterRead
 events:SetScript("OnEvent", function(_, event, unit)
   if Display.recipientNameDisplays then Display.RefreshDebuffRecipientEvent(event, unit) end
@@ -7694,9 +8200,12 @@ events:SetScript("OnEvent", function(_, event, unit)
   if event == "NAME_PLATE_UNIT_ADDED" or event == "NAME_PLATE_UNIT_REMOVED" then
     InitPlateObservers()
     for region in pairs(plateObservers) do
-      local data = region.blizzardAuraDisplay.data
+      local native = region.blizzardAuraDisplay
+      local data = native.data
       local trigger = Display.GetSavedTrigger(data)
       local mode = trigger and trigger.unit
+      local tokens = mode == "nameplate" and event == "NAME_PLATE_UNIT_REMOVED" and pendingTokens[region]
+      local serial = tokens and type(unit) == "string" and not issecretvalue(unit) and tokens[unit]
       -- A paused editor can keep this reader enabled even with the display
       -- hidden. End that binding before the same token can name a new unit.
       if mode == "nameplate" and event == "NAME_PLATE_UNIT_REMOVED" and (editorRetaining or not region:IsShown())
@@ -7726,12 +8235,23 @@ events:SetScript("OnEvent", function(_, event, unit)
           Private.StopProfileAura(region.id)
         end
       end
+      -- An absent slot in a stopped reserve cannot service a removed plate.
+      -- Hidden displays also see removals. Keep pending builds and new arrivals.
+      if serial and pendingTokens[region] == tokens and tokens[unit] == serial
+        and region.blizzardAuraDisplay == native and ReserveStopped(native) and not native.instanceQueue then
+        local slot = tonumber(unit:match("^nameplate([1-9]%d?)$"))
+        if slot and slot <= UnitCount("nameplate") and native.instances and not native.instances[slot] then
+          tokens[unit] = nil
+          if not next(tokens) then pendingTokens[region] = nil end
+        end
+      end
       -- A display that watches eligibility can need new sounds even if its own
       -- unit is not a nameplate. A binding pass can also have hidden the region.
       if trigger and HasNativeSoundAction(data) and Display.UsesUnitEligibility(trigger) and region:IsShown() then SyncSounds(region) end
     end
   elseif not modes or next(modes) then
     local outsideGroupPlate, memberNameReads
+    local worldRefresh = event == "PLAYER_ENTERING_WORLD" and {} or nil
     local plateName = event == "UNIT_NAME_UPDATE" and not issecretvalue(unit) and type(unit) == "string" and unit:match("^nameplate%d+$")
     local bindings = Display.FixedBindingObservers(event, unit)
     if plateName or bindings then InitPlateObservers() end
@@ -7786,7 +8306,7 @@ events:SetScript("OnEvent", function(_, event, unit)
         if event == "PLAYER_TARGET_CHANGED" and mode == "target" and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: target changed, refreshing its units (restricted %s)"):format(tostring(region.id), tostring(Restricted()))) end
         if not ((event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_ROLES_ASSIGNED")
           and groupModes[mode] and QueueRaidFrameRoster(region)) then
-          RefreshUnits(region, nil, nil, true, nil, unitFramesByToken, rosterRead)
+          RefreshUnits(region, nil, nil, true, nil, unitFramesByToken, rosterRead, nil, nil, worldRefresh)
         end
       end
       if skipUnrelatedPlate or (classFrameName and plateName) or not (region:IsShown() or region.faFrameBinding) then
@@ -7862,7 +8382,7 @@ events:SetScript("OnEvent", function(_, event, unit)
         local ok, frames = xpcall(Display.RefreshFramePlacement, geterrorhandler(), region, not placement, exitFrames, placement and repairs or nil)
         if ok then exitFrames = frames else lockedUnits[region] = true end
       else
-        exitFrames = Display.RefreshFramePlacement(region, not placement, exitFrames)
+        exitFrames = Display.RefreshFramePlacement(region, not placement, exitFrames, nil, placement)
       end
     else pendingTokens[region] = nil end
   end
@@ -7891,7 +8411,11 @@ events:SetScript("OnEvent", function(_, event, unit)
           local selection = {}
           for token in pairs(tokens) do selection[token] = true end
           Private.HitchOp("owed plate refresh attempted", native.data and native.data.id)   -- (1.4.6-dev.9, capture only)
+          local through = Display.refreshTokenSerial
           RefreshUnits(region, nil, selection, true)
+          if pendingTokens[region] == tokens then
+            RetireDepartedSlots(region, native, tokens, selection, through)
+          end
         else pendingTokens[region] = nil end
       end
     end

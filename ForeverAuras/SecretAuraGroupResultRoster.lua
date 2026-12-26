@@ -374,7 +374,10 @@ end
 local spareRosterWork
 -- Nested notifications invalidate any sample from an earlier pass.
 local rosterDispatch = 0
-local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus, worldReads, pass, previous)
+function Display.CurrentRosterPass()
+  return rosterDispatch
+end
+local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken, flagStatus, worldReads, pass, previous, requests)
   local data = state.data
   if leaving or not region:IsShown() or (WeakAuras.IsOptionsOpen() and not InCombatLockdown()) then
     state.epoch = state.epoch + 1
@@ -532,6 +535,12 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
   local missing = allowsZero or (trigger.showClones and trigger.combinePerUnit and (trigger.perUnitMode=="all" or trigger.perUnitMode=="unaffected"))
   local show = #units > 0 or (complete and allowsZero)
   local info = {units=units,complete=complete}
+  -- Only this synchronous roster callback may combine requests. A nested
+  -- event advances the serial, and retries have no pass of their own.
+  if tracker and clones.shared and pass == rosterDispatch and type(force) == "table" then
+    requests = requests or {}
+    force.rosterPass, force.rosterIDs, force.requests = pass, ids, requests
+  end
   state.info, state.statuses, state.ids = info, statuses, ids
   local settling = missing and complete and show and (changed or force or not state.ready)
   local ok = Display.RefreshGroupResult(region,data,units,show and not settling,info,force,worldReads,worldReads and ids)
@@ -564,7 +573,7 @@ local function Rebind(region, state, refresh, changedPet, rosterWork, flagToken,
     C_Timer.After(0.25,function() probe(false) end)
   end
   if tracker and state.ready and not state.configure and clones.shared and state.epoch == epoch then
-    return ok, nil, state
+    return ok, nil, state, requests
   end
   return ok
 end
@@ -755,7 +764,7 @@ local function OnRosterEvent(_, event, unit)
     for region in pairs(stopped) do Park(region) end
   end
   rosterDispatch = rosterDispatch + 1
-  local pass, previous = rosterDispatch, nil
+  local pass, previous, requests = rosterDispatch
   local checkedUnit, checkedStatus, raidToken, rosterWork, labelReads, worldReads
   for region,state in pairs(live) do
     local mode, token, changedPet, rebindToken, rebindStatus = nil, unit
@@ -848,8 +857,8 @@ local function OnRosterEvent(_, event, unit)
           if not worldReads.worldPass.interrupted then resume = worldReads end
         end
       end
-      local ok, nextWork, source = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus,resume,pass,previous)
-      previous = source
+      local ok, nextWork, source, refreshed = Rebind(region,state,mode,changedPet,rosterWork,rebindToken,rebindStatus,resume,pass,previous,requests)
+      previous, requests = source, refreshed
       if worldReads and (not resume or not ok) then worldReads.generation = worldReads.generation + 1 end
       rosterWork = nextWork
       if labelReads and not nextWork then labelReads.generation=labelReads.generation+1 end

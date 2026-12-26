@@ -65,7 +65,9 @@ function ForeverAurasAPI:ImportAura(importString, callback)
   local ok, refused, reason = xpcall(WeakAuras.Import, geterrorhandler(), decoded, nil, finishImport)
   if not ok then return false, "the import failed" end
   if refused == false or reason then return false, reason end
-  if not WeakAuras.IsOptionsOpen() then return false, "the options could not open" end
+  if not WeakAuras.IsOptionsOpen() and not (Private.OptionsOpening and Private.OptionsOpening()) then
+    return false, "the options could not open"
+  end
   pendingImport = { callback = callback }
   return true
 end

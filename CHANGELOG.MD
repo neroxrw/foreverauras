@@ -1,5 +1,29 @@
 # Changelog
 ## VERSIONS
+## 1.4.78
+- Fix the options window not opening on the first click after logging in
+- Fix displays freezing when the options window failed to open
+
+## 1.4.77
+Performance
+- Spread aura updates across frames when entering and leaving combat
+- Share more aura checks across player, target and focus rows
+- Reduce repeated raid frame and glow updates after combat
+- Stop retrying updates for departed group members and removed nameplates
+- Avoid repeated friend list scans during bursts of Battle.net updates
+
+Aura (Modern):
+- Keep centered rows aligned when Remaining Time icons are hidden
+- Keep reminder timers aligned after hiding and restoring the UI in combat
+- Restore matching reminder timers after a battle resurrection
+- Keep other Missing icons visible when a reminder unloads in combat
+
+Fixes
+- Fix a login error when another class's aura is used as an anchor
+- Fix a blank Trigger tab on displays with glow conditions
+- Prevent Pixel Glow and AutoCast Glow errors when frame sizes are restricted
+- Fix preview animation errors when displays unload in combat
+
 ## 1.4.75
 Aura (Modern):
 - Keep compatible player rows sharing scans after spell ID edits and pack updates

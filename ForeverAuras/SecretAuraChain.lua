@@ -1820,6 +1820,11 @@ function Display.MeasureFilters(data, native)
   local trigger = Display.GetTrigger(data)
   if not trigger then return nil end
   local showOn = Display.ShowOn(trigger)
+  -- Remaining Time icons already measure both directions with duration
+  -- text. An ANY_AURA chain would override the forward measurement while
+  -- the buff is still present but outside the display window.
+  if showOn == "showOnActive" and data.regionType == "icon" and trigger.secretUseRem
+    and Display.RemainingWindow(trigger) then return nil end
   local filter, candidates = Display.FilterString(trigger), Display.CandidateFilters(data)
   if showOn == "showOnMissing" then return filter, candidates, true, ANY_AURA end
   if showOn == "showOnActive" and not Display.UsesGate(data) and Display.MaxAuras(data) <= CHAIN_RECORDS then return filter, candidates, false, ANY_AURA end

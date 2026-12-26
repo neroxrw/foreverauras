@@ -264,6 +264,8 @@ end
 -- With no capture running nothing is built, kept or walked per event: HitchOp returns at once,
 -- no cause is written, and ProfiledEvent runs exactly as Private.Profiled does.
 local hitchCause, hitchCauseIsScan
+local compactRole = {main="main", ["shared group clones"]="group", ["group clones"]="group",
+  missing="missing", ["shared reminders"]="reminders"}
 function Private.HitchOp(what, id, role, n)
   if not hitch.active then return end
   if hitch.report then
@@ -272,7 +274,15 @@ function Private.HitchOp(what, id, role, n)
     elseif what == "list refresh returned" then Private.HitchCount("refresh returns", n)
     elseif what == "owed full unit refresh attempted" then Private.HitchCount("deferred refresh attempts", n) end
   end
-  if hitch.compact then return end
+  if hitch.compact then
+    if what == "list refresh asked" then
+      local key = compactRole[role] or "other"
+      local a = hitch.phase.requests
+      a[key] = (a[key] or 0)+(n or 1)
+    elseif what == "owed member refresh attempted" then Private.HitchCount("member retries", n)
+    elseif what == "owed unit placement attempted" then Private.HitchCount("placement retries", n) end
+    return
+  end
   local cause = hitchCause == nil and "cause not recorded" or hitchCauseIsScan and ("load scan on " .. tostring(hitchCause)) or ("on " .. tostring(hitchCause))
   local name = "ops: " .. what .. " | " .. tostring(id) .. (role and (" [" .. role .. "]") or "") .. " | " .. cause
   hitch.counts[name] = (hitch.counts[name] or 0) + (n or 1)
@@ -333,12 +343,14 @@ local function StopProfilingHitch(map, id)
   if not map[id] then return end
   map[id].count = map[id].count - 1
   if map[id].count == 0 then
-    local elapsed = debugprofilestop() - map[id].start
+    local now = debugprofilestop()
+    local elapsed = now - map[id].start
     map[id].elapsed = map[id].elapsed + elapsed
     if elapsed > map[id].spike then
       map[id].spike = elapsed
     end
     HitchAccumulate(map, id, elapsed)
+    return now
   end
 end
 
@@ -557,6 +569,130 @@ local function StopProfileSystemHitch(system)
   StopProfilingHitch(profileData.systems, system)
 end
 
+-- Compact capture only. Split the same outer "wa" clock by its innermost
+-- labelled system. Aura timers, cooldown samples and client work aren't
+-- additional pieces. A child without its own category inherits the parent.
+-- Keep the working stack local to this recording, never save system labels.
+local phase = {}
+do
+  local function category(name)
+    if type(name) ~= "string" then return false end
+    if name:find("^LibGetFrame:") then return "finder" end
+    if name:find("^Modern group roster ") or name:find("^Modern group clones ") then return "group" end
+    if name:find("^aura %(modern%)") or name:find("^BlizzardAuraDisplay ") or name:find("^SecretAura") or name == "load: secretAura" then return "modern" end
+    if name:find("^bufftrigger2 ") or name:find("^BuffTrigger2 ") or name == "load: aura2" then return "legacy" end
+    if name:find("^Conditions ") or name == "dynamic conditions" or name == "timer conditions" or name == "load: conditions" then return "conditions" end
+    if name == "load" or name:find("^load: ") then return "load" end
+    if name == "generictrigger cd tracking" or name == "generictrigger GCD_UPDATE" then return "cooldown" end
+    if name == "display updates" or name:find("^display: ") or name == "frame tick" or name:find("^Region")
+      or name:find("^Sub") or name:find("^dynamicgroup") or name == "animations" then return "regions" end
+    return false
+  end
+
+  local function charge(p, t)
+    local key = p.stack[p.depth]
+    if t < p.last then p.invalid = true; return end
+    p.times[key] = (p.times[key] or 0) + (t - p.last)
+    p.last = t
+  end
+
+  function phase.start(system)
+    StartProfileSystem(system)
+    local p = hitch.phase
+    if not p then return end
+    if system == "LibGetFrame: GetUnitFrame" then Private.HitchCount("frame lookup calls") end
+    if p.invalid then return end
+    local i = p.depth + 1
+    local all, item = profileData.systems.wa, profileData.systems[system]
+    if i > 128 or all.count ~= i then p.invalid = true; return end
+    -- Common case reuses the timestamp already read by the profiler.
+    if i == 1 then p.last = all.start
+    else charge(p, item.count == 1 and item.start or debugprofilestop()) end
+    if item.phaseKey == nil then item.phaseKey = category(system) end
+    p.names[i], p.stack[i], p.depth = system, item.phaseKey or p.stack[i-1] or "other", i
+  end
+
+  function phase.stop(system)
+    if focus.id then FocusSystemStop(system) end
+    local outer = StopProfilingHitch(profileData.systems, "wa")
+    local inner = StopProfilingHitch(profileData.systems, system)
+    local p = hitch.phase
+    if not p or p.invalid then return end
+    local i = p.depth
+    if i == 0 or p.names[i] ~= system or (i == 1) ~= (outer ~= nil) then p.invalid = true; return end
+    charge(p, outer or inner or debugprofilestop())
+    p.names[i], p.stack[i], p.depth = nil, nil, i-1
+  end
+
+  function phase.clear(p)
+    for i=1,p.depth do p.names[i], p.stack[i] = nil, nil end
+    p.depth, p.last, p.invalid = 0, nil, nil
+    p.flagsAt, p.combatAt, p.restrictionAt = nil, nil, nil
+    for k in pairs(p.times) do p.times[k] = 0 end
+    for k in pairs(p.requests) do p.requests[k] = 0 end
+  end
+
+  local keys = {"load","legacy","modern","group","finder","conditions","regions","cooldown","other"}
+  local roles = {"main","group","missing","reminders","other"}
+  function phase.store(out, p)
+    -- Events and slow frames rotate independently. Never point at live
+    -- accumulators and always replace every field on reuse.
+    local wa = profileData.systems.wa
+    local invalid = p.invalid or p.depth ~= 0 or (wa and wa.count ~= 0)
+    local sum = 0
+    local t = out.phases or {}
+    for _,k in ipairs(keys) do
+      t[k] = p.times[k] or 0
+      sum = sum + t[k]
+    end
+    if invalid or math.abs(sum - out.trackedMs) > 0.001 then
+      out.phases, out.phaseSkipped = nil, true
+    else
+      out.phases, out.phaseSkipped = t, nil
+    end
+    local requests = out.phaseRefreshes or {}
+    for _,k in ipairs(roles) do requests[k] = p.requests[k] or 0 end
+    out.phaseRefreshes = requests
+    out.flagsAt, out.combatAt, out.restrictionAt = p.flagsAt, p.combatAt, p.restrictionAt
+    local c = hitch.counts
+    out.memberRetries, out.placeRetries = c["member retries"], c["placement retries"]
+    out.clip, out.spare, out.glow = c["clip access"], c["spare access"], c["unit glow returned"]
+    out.lookupCalls = c["frame lookup calls"]
+  end
+
+  -- One example per kind, selected from the last 128 event records.
+  -- Counts apply to the same interval. The whole-interface wait outside
+  -- these timers cannot be assigned to Blizzard or to any one addon.
+  function phase.print(r)
+    local peaks, skipped = {}, 0
+    for _,s in ipairs(r.events) do
+      local k = s.edge or (s.flags and "flags")
+      if k and not s.equip and k ~= "mixed" then
+        if s.phaseSkipped then skipped = skipped+1 end
+        if not peaks[k] or s.ms > peaks[k].ms then peaks[k] = s end
+      end
+    end
+    for _,k in ipairs({"entry","exit","flags"}) do
+      local s = peaks[k]
+      if s then
+        local p = s.phases
+        local label = k == "flags" and "flags only" or k
+        local split = p and ("load %.2f legacy %.2f modern %.2f group %.2f finder %.2f conditions %.2f regions %.2f CD %.2f other %.2f")
+          :format(p.load,p.legacy,p.modern,p.group,p.finder,p.conditions,p.regions,p.cooldown,p.other) or "timing interrupted"
+        prettyPrint(("Recent peak %s #%d ms | wall %.2f FA %.2f | %s"):format(label,s.frame,s.ms,s.trackedMs,split))
+        local a = s.phaseRefreshes
+        prettyPrint(("  #%d refresh asks | main %d group %d missing %d reminders %d other %d | glow calls %d | lookups %d | retries full/member/place %d/%d/%d")
+          :format(s.frame,a.main,a.group,a.missing,a.reminders,a.other,s.glow or 0,s.lookupCalls or 0,s.deferred or 0,s.memberRetries or 0,s.placeRetries or 0))
+      end
+    end
+    if skipped > 0 then prettyPrint(("Incomplete FA splits in recent events | %d"):format(skipped)) end
+    if r.entry.edges + r.exit.edges > 0 then
+      prettyPrint(("Up to 1s from entry/exit, including edge | glow calls %d/%d | reminder access denied clip %d/%d spare %d/%d")
+        :format(r.entry.glow or 0,r.exit.glow or 0,r.entry.clip or 0,r.exit.clip or 0,r.entry.spare or 0,r.exit.spare or 0))
+    end
+  end
+end
+
 local function StopProfileAuraHitch(id)
   StopProfilingHitch(profileData.auras, id)
   if focus.id then FocusStop(id) end
@@ -606,6 +742,164 @@ do
       creates=0, requested=0, returned=0, deferred=0}
   end
 
+-- Compare like lengths on the same pull, including work landing
+-- after the combat notification. No sweeps or per-interval allocation.
+local function groupSize()
+  if not GetNumGroupMembers then return end
+  local ok, n = pcall(GetNumGroupMembers)
+  if ok and not issecretvalue(n) and type(n) == "number" and n >= 0 and n <= 40 and n == math.floor(n) then return n end
+end
+
+local function side()
+  return {before={}, after={}, count=0}
+end
+
+function report.beginPairs(r)
+  r.partyStart = groupSize()
+  r.interfaceStartKB = collectgarbage("count")
+  r.pairs = {entry=side(), exit=side(), clean=0, skipped=0}
+end
+
+local function completePair(p)
+  local q = p[p.kind]
+  q.count = q.count + 1
+  local pos = (q.count-1) % 64 + 1
+  q.before[pos], q.after[pos] = p.old, p.peak
+  p.kind = nil
+end
+
+function report.pair(r, e, edge, ms)
+  local p = r.pairs
+  if not p then return end
+  local dirty = e.equip or e.loading or e.zone or e.scale or e.roster
+  if p.kind then
+    if dirty or edge then
+      p.kind, p.skipped = nil, p.skipped+1
+    else
+      p.peak = math.max(p.peak, ms)
+      p.left = p.left - 1
+      if p.left == 0 then completePair(p) end
+      -- Neither post interval can become the next baseline.
+      p.clean = 0
+      return
+    end
+  end
+  if edge then
+    if not dirty and edge ~= "mixed" and p.clean >= 3 then
+      p.kind, p.left, p.peak = edge, 2, ms
+      p.old = math.max(p.one, p.two, p.three)
+    else
+      p.skipped = p.skipped+1
+    end
+  end
+  if dirty or edge or e["flags:player"] or e["faction:player"] then
+    p.clean = 0
+  else
+    p.clean = math.min(3, p.clean+1)
+    p.one, p.two, p.three = ms, p.one, p.two
+  end
+end
+
+function report.endPairs(r)
+  local p = r.pairs
+  if not p then return end
+  r.partyStop = groupSize()
+  r.interfaceStopKB = collectgarbage("count")
+  if p.kind then p.skipped = p.skipped+1 end
+  p.kind,p.left,p.old,p.peak,p.clean,p.one,p.two,p.three = nil,nil,nil,nil,nil,nil,nil,nil
+  local function median(values)
+    local v = {}
+    for i,n in ipairs(values) do v[i]=n end
+    table.sort(v)
+    local m = math.floor(#v/2)+1
+    if #v%2 == 1 then return v[m] end
+    return (v[m-1]+v[m])/2
+  end
+  local function label(t)
+    if t.count == 0 then return "none" end
+    local diff = {}
+    for i,n in ipairs(t.after) do diff[i]=n-t.before[i] end
+    return ("%d/%d %.1f > %.1f (paired %+.1f)"):format(#t.before,t.count,median(t.before),median(t.after),median(diff))
+  end
+  prettyPrint(("Group size %s > %s | UI heap %.1f > %.1f MiB | 3-frame peak ms, medians of last 64 quiet starts, before > from event | entry %s | exit %s | skipped %d")
+    :format(tostring(r.partyStart or "?"),tostring(r.partyStop or "?"),r.interfaceStartKB/1024,r.interfaceStopKB/1024,label(p.entry),label(p.exit),p.skipped))
+end
+
+  -- One window per complete player-flags interval, even when they overlap.
+  -- Only a combat edge in that same interval identifies entry or exit.
+  -- Keep the nine wall times and pending bins in capture scratch only.
+  local function flagBin()
+    return {n=0, sumMs=0, peakMs=0}
+  end
+
+  local function flagWindow(r, snap, flags, edge, ms)
+    local w = r.flagWindows
+    local slot = (r.total-1) % 9 + 1
+    snap.wall[slot] = ms
+    if flags then
+      snap.pending[slot] = (edge == "entry" or edge == "exit") and w[edge] or w.other
+      w.incomplete = w.incomplete + 1
+    end
+    local first = r.total % 9 + 1
+    local bin = snap.pending[first]
+    if not bin then return end
+    snap.pending[first] = false
+    w.incomplete = w.incomplete - 1
+    bin.n = bin.n + 1
+    for offset=0,8 do
+      local wall = snap.wall[(first-1+offset) % 9 + 1]
+      bin.sumMs = bin.sumMs + wall
+      if not bin.frame or wall > bin.peakMs then
+        bin.peakMs, bin.frame, bin.offset = wall, r.total-8+offset, offset
+      end
+    end
+  end
+
+  local function printFlagWindows(w)
+    local parts = {}
+    for _,key in ipairs({"entry","exit","other"}) do
+      local b = w[key]
+      if b.n > 0 then
+        parts[#parts+1] = ("%s %d/%.2f (#%d +%d)/%.2f"):format(key,b.n,b.peakMs,b.frame,b.offset,b.sumMs/b.n)
+      end
+    end
+    if #parts > 0 or w.incomplete > 0 then
+      parts[#parts+1] = ("incomplete %d"):format(w.incomplete)
+      prettyPrint("Player flags + 8, wall ms | count/peak (#frame +offset)/mean total | " .. table.concat(parts," | "))
+    end
+  end
+
+  -- Cumulative counters span switches. Two boundary reads also catch an
+  -- off/on cycle whose final setting matches the start of the capture.
+  local function finishPace(r)
+    local first = r.paceStart
+    r.paceStart = nil
+    if not first and not Private.TrackerPaceSnapshot then
+      if WeakAuras.TrackerPace then prettyPrint(WeakAuras.TrackerPace("status")) end
+      return
+    end
+    local last = Private.TrackerPaceSnapshot and Private.TrackerPaceSnapshot()
+    if not first or not last then
+      prettyPrint("Aura list pacing this capture | unavailable")
+      return
+    end
+    local mixed = first.generation ~= last.generation or first.on ~= last.on or first.failed ~= last.failed
+    local start, stop = first.on and "ON" or "OFF", last.on and "ON" or "OFF"
+    local p = {mode=mixed and "MIXED" or stop, startOn=first.on, stopOn=last.on, failed=last.failed,
+      pendingStart=first.pending, pending=last.pending}
+    -- ForeverAuras: what SecretAuraTurns.lua counts.
+    for _,key in ipairs({"waves","delayed","early","overlap","batches","refused"}) do
+      p[key] = last[key] - first[key]
+    end
+    p.owed = last.owed
+    -- Eligibility may have come and gone between the two snapshots.
+    if p.mode=="OFF" and p.waves>0 then p.mode="MIXED" end
+    r.pace = p
+    prettyPrint(("Aura list pacing this capture | %s (%s > %s)%s | waiting %d > %d | waves %d, delayed %d, early %d, overlaps %d, batches %d, refused %d, not resumed %d")
+      :format(p.mode,start,stop,p.failed and " STOPPED" or "",p.pendingStart,p.pending,p.waves,p.delayed,p.early,
+        p.overlap,p.batches,p.refused,p.owed))
+  end
+
   function report.start()
     if not hitch.quiet and not hitch.compact then return end
     local r = {build=WeakAuras.versionString, threshold=hitch.threshold, started=stamp(),
@@ -616,6 +910,13 @@ do
       if not issecretvalue(class) and type(class) == "string" then r.class = class end
     end
     if Private.BeginHitchReaders then r.startReaders, hitch.readers = Private.BeginHitchReaders() end
+    if r.mode == "compact" then
+      report.beginPairs(r)
+      if Private.TrackerPaceSnapshot then r.paceStart = Private.TrackerPaceSnapshot() end
+      r.flagWindows = {entry=flagBin(), exit=flagBin(), other=flagBin(), incomplete=0}
+      hitch.compact.wall, hitch.compact.pending = {}, {}
+      for i=1,9 do hitch.compact.wall[i], hitch.compact.pending[i] = 0, false end
+    end
     hitch.report = r
   end
 
@@ -642,6 +943,11 @@ do
     w.requested = w.requested + (c["refresh requests"] or 0)
     w.returned = w.returned + (c["refresh returns"] or 0)
     w.deferred = w.deferred + (c["deferred refresh attempts"] or 0)
+    if hitch.phase then
+      w.glow = (w.glow or 0) + (c["unit glow returned"] or 0)
+      w.spare = (w.spare or 0) + (c["spare access"] or 0)
+      w.clip = (w.clip or 0) + (c["clip access"] or 0)
+    end
     if hitch.left <= 0 then hitch.window = nil end
   end
 
@@ -655,8 +961,8 @@ do
     ["load: secretAura"]=true, ["load: conditions"]=true, ["display updates"]=true,
     ["RegionRegionPrototype OnUpdate"]=true, ["GenericTrigger OnUpdate"]=true,
     ["generictrigger cd tracking"]=true, ["generictrigger GCD_UPDATE"]=true,
-    ["aura (modern) - events"]=true, ["aura (modern) - group layout"]=true,
-    ["LibGetFrame: GetUnitFrame"]=true, ["LibGetFrame: scan frames"]=true,
+    ["aura (modern) - events"]=true, ["aura (modern) - turns"]=true, ["aura (modern) - group layout"]=true,
+    ["LibGetFrame: GetUnitFrame"]=true, ["LibGetFrame: verify raid parents"]=true, ["LibGetFrame: scan frames"]=true,
     ["ForeverAuras OnEvent PLAYER_REGEN_ENABLED"]=true,
     ["ForeverAuras OnEvent PLAYER_REGEN_DISABLED"]=true,
     ["BlizzardAuraDisplay OnEvent ADDON_RESTRICTION_STATE_CHANGED"]=true,
@@ -701,18 +1007,91 @@ do
     out.enables, out.disables = c["container enable"], c["container disable"]
     out.loads, out.unloads, out.paced = c["display loaded"], c["display unloaded"], c["display load paced"]
     out.atFlags, out.playerAtFlags = hitch.atFlags, hitch.playerAtFlags
+    if hitch.phase then
+      if edge or out.flags then phase.store(out, hitch.phase)
+      else
+        out.phases, out.phaseSkipped, out.phaseRefreshes = nil, nil, nil
+        out.flagsAt, out.combatAt, out.restrictionAt = nil, nil, nil
+        out.memberRetries, out.placeRetries, out.clip, out.spare, out.glow, out.lookupCalls = nil, nil, nil, nil, nil, nil
+      end
+    end
     if readers then
       out.enabled, out.player, out.target = readers.enabled, readers.byUnit.player or 0, readers.byUnit.target or 0
       out.unknownUnit = readers.byUnit.unknown or 0
     end
   end
 
+  -- LastTime need not describe our wall interval. Preserve both observations
+  -- separately at consecutive boundaries. Never sum or shift their values.
+  local function publicMs(x)
+    if not issecretvalue(x) and type(x) == "number" and x >= 0 and x < math.huge then return x end
+  end
+
+  local function readMs(fn, ...)
+    if not fn then return nil end
+    local ok, value = pcall(fn, ...)
+    if ok then return publicMs(value) end
+  end
+
+  local function clientSample(snap)
+    -- Quiet already made these observations. No additional calls there.
+    if not hitch.compact then
+      return publicMs(snap.addonMs), publicMs(snap.allMs), publicMs(snap.containerMs), publicMs(snap.clientMs)
+    end
+    local p = C_AddOnProfiler
+    local metric = Enum and Enum.AddOnProfilerMetric and Enum.AddOnProfilerMetric.LastTime
+    if not p or not metric or not p.GetAddOnMetric or not (p.GetApplicationMetric or p.GetOverallMetric) then return end
+    local before = debugprofilestop()
+    local fa = readMs(p.GetAddOnMetric, AddonName, metric)
+    local all = readMs(p.GetOverallMetric, metric)
+    local container = readMs(p.GetAddOnMetric, "Blizzard_AuraContainer", metric)
+    local client = readMs(p.GetApplicationMetric, metric)
+    return fa, all, container, client, publicMs(debugprofilestop() - before)
+  end
+
+  local function clientPair(out, snap, want)
+    local preceding = hitch.nextClientRow
+    hitch.nextClientRow = nil
+    -- Recycled ring slots must forget both samples, even on a non-edge.
+    if out then
+      out.faNext, out.allNext, out.containerNext, out.clientNext, out.probeNext = nil, nil, nil, nil, nil
+      out.wallNext, out.observerNext, out.sweepNext = nil, nil, nil
+      if not want then
+        out.faAt, out.allAt, out.containerAt, out.clientAt, out.probeAt = nil, nil, nil, nil, nil
+        out.observerAt, out.sweepAt = nil, nil
+      end
+    end
+    if not preceding and not want then return end
+    local fa, all, container, client, probe = clientSample(snap)
+    if preceding then
+      preceding.faNext, preceding.allNext, preceding.containerNext = fa, all, container
+      preceding.clientNext, preceding.probeNext, preceding.wallNext = client, probe, snap.frameMs
+      preceding.observerNext, preceding.sweepNext = hitch.observerMs, hitch.sweepMs
+    end
+    if want then
+      out.faAt, out.allAt, out.containerAt = fa, all, container
+      out.clientAt, out.probeAt, out.observerAt, out.sweepAt = client, probe, hitch.observerMs, hitch.sweepMs
+      hitch.nextClientRow = out
+    end
+  end
+
+
   function report.sample(snap)
     local r, e, ms = hitch.report, hitch.events, snap.frameMs
     r.total = r.total + 1
     if ms > r.peak then r.peak = ms end
     local edge = e["+combat"] and (e["-combat"] and "mixed" or "entry") or e["-combat"] and "exit"
+    if r.pairs then
+      report.pair(r, e, edge, ms)
+      flagWindow(r, snap, e["flags:player"], edge, ms)
+    end
     if edge or hitch.window then window(r, edge, ms) end
+    local discovery = hitch.counts["discovery parents checked"]
+    if discovery then r.discoveryParents = (r.discoveryParents or 0) + discovery end
+    local stable = hitch.counts["glow placement reused"]
+    if stable then r.stableGlows = (r.stableGlows or 0) + stable end
+    local confirmed = hitch.counts["confirmed raid parent"]
+    if confirmed then r.confirmedParents = (r.confirmedParents or 0) + confirmed end
     local visits = hitch.counts["Legacy restriction unit visits"]
     if visits then
       local t = r.legacyRestriction or {frames=0, visits=0, sum=0, peak=0}
@@ -727,11 +1106,14 @@ do
       local out = r.events[index] or {}
       r.events[index] = out
       store(out, r, snap, edge)
+      clientPair(out, snap, edge or out.flags)
       if hitch.atFlags then
         r.minEnabled = math.min(r.minEnabled or hitch.atFlags, hitch.atFlags)
         r.maxEnabled = math.max(r.maxEnabled or hitch.atFlags, hitch.atFlags)
         if out.enabled ~= hitch.atFlags then r.changed = (r.changed or 0) + 1 end
       end
+    elseif hitch.nextClientRow then
+      clientPair(nil, snap, false)
     end
     if ms < r.threshold then return end
     r.slow = r.slow + 1
@@ -750,6 +1132,7 @@ do
 
   function report.stop(cd)
     local r = hitch.report
+    hitch.nextClientRow = nil
     hitch.report, hitch.window, hitch.left, hitch.atFlags, hitch.playerAtFlags = nil, nil, nil, nil, nil
     if not r then return end
     if Private.EndHitchReaders then
@@ -758,14 +1141,26 @@ do
     hitch.readers = nil
     r.stopped, r.signals, r.intervals, r.casts = stamp(), hitch.signals, hitch.edges, hitch.cast
     table.sort(r.events, function(a,b) return a.frame < b.frame end)
+    if r.mode == "compact" then
+      report.endPairs(r)
+      printFlagWindows(r.flagWindows)
+      finishPace(r)
+      if Private.CompactFlagBindings then r.flagBindings = Private.CompactFlagBindings() end
+      phase.print(r)
+    end
     if cd then
       r.cooldown = {total=cd.total, worst=cd.worst, wall=cd.wall, withCast=cd.withCast, interrupted=cd.interrupted}
     end
     r.finder = {}
     local finder = LGF.GetProfileData()
-    for _, id in ipairs({"scan started", "scan frames", "callbacks", "GetUnitFrame"}) do
+    for _, id in ipairs({"scan started", "scan frames", "callbacks", "GetUnitFrame", "verify raid parents"}) do
       local row = finder[id]
       if row then r.finder[id] = {calls=row.calls, elapsed=row.elapsed, spike=row.spike} end
+    end
+    local check = finder["verify raid parents"]
+    if (check or r.stableGlows) and r.mode == "compact" then
+      prettyPrint(("Raid-frame checks | %d batches, %d bindings reused | %d verified at discovery, %d unchanged glows")
+        :format(check and check.calls or 0, r.confirmedParents or 0, r.discoveryParents or 0, r.stableGlows or 0))
     end
     if type(ForeverAurasSaved) == "table" then ForeverAurasSaved.hitchSummary = r end
     if Private.PrintHitchReaders then Private.PrintHitchReaders(r) end
@@ -1066,8 +1461,8 @@ hitchFrame:SetScript("OnUpdate", function()
   local now = debugprofilestop()
   local mem = collectgarbage("count")
   local sweepMs
-  -- Compact mode reuses one record. The summaries need only these two
-  -- readings. Skip detailed snapshots, addon sweeps and following samples.
+  -- Compact reuses one record. Take fixed client metrics only at the
+  -- selected boundaries in report.sample. No sweep or detailed snapshot.
   if hitch.stamp and hitch.compact then
     local snap = hitch.compact
     snap.frameMs, snap.memDelta = now - hitch.stamp, mem - hitch.lastMem
@@ -1114,6 +1509,7 @@ hitchFrame:SetScript("OnUpdate", function()
   else
     cooldownTiming.Sample(nil)
   end
+  if hitch.phase then phase.clear(hitch.phase) end
   if hitch.atFlags then hitch.atFlags, hitch.playerAtFlags = nil, nil end
   hitch.lastMem = mem
   hitch.stamp = now
@@ -1156,6 +1552,13 @@ hitchFrame:SetScript("OnEvent", function(_, event, unit)
   if hitchUnitEvents[event] then
     if unit ~= "player" and unit ~= "target" then return end
     label = label .. ":" .. unit
+  end
+  -- Offsets mark the recorder's first callback, not the start of client work.
+  local p = hitch.phase
+  if p and hitch.stamp then
+    if label == "flags:player" and not p.flagsAt then p.flagsAt = debugprofilestop() - hitch.stamp
+    elseif (label == "+combat" or label == "-combat") and not p.combatAt then p.combatAt = debugprofilestop() - hitch.stamp
+    elseif label == "restriction" and not p.restrictionAt then p.restrictionAt = debugprofilestop() - hitch.stamp end
   end
   if event == "UNIT_FLAGS" and unit == "player" and hitch.readers and not hitch.events[label] then
     hitch.atFlags, hitch.playerAtFlags = hitch.readers.enabled, hitch.readers.byUnit.player or 0
@@ -1255,8 +1658,9 @@ local function FinishHitchCapture(cooldownCapture)
   wipe(hitch.touched)
   hitch.used = 0
   local compact = hitch.compact
-  hitch.compact = nil
+  hitch.compact, hitch.phase, Private.hitchCompactCounts = nil, nil, nil
   if compact then
+    Private.StartProfileSystem, Private.StopProfileSystem = StartProfileSystem, StopProfileSystemHitch
     prettyPrint(("Compact capture | %d of %d complete intervals >= %.1fms | peak %.2fms")
       :format(compact.slow, compact.total, hitch.threshold, compact.peak))
   else
@@ -1285,7 +1689,7 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet, compact)
     -- neither a net change nor the memory made. Times overlap with whatever called them.
     local finder = LGF.GetProfileData()
     local parts = {}
-    for _, id in ipairs({"scan started", "scan frames", "callbacks", "GetUnitFrame"}) do
+    for _, id in ipairs({"scan started", "scan frames", "callbacks", "GetUnitFrame", "verify raid parents"}) do
       local entry = finder[id]
       if entry then
         parts[#parts + 1] = ("%s x%d, %.1fms total, worst %.1fms"):format(id, entry.calls or 0, entry.elapsed or 0, entry.spike or 0)
@@ -1319,6 +1723,10 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet, compact)
   WeakAuras.StartProfile()
   if currentProfileState ~= "profiling" then return end
   hitch.compact = compact == true and {total = 0, slow = 0, peak = 0} or nil
+  if hitch.compact then
+    hitch.phase = {names={}, stack={}, depth=0, times={}, requests={}}
+    Private.hitchCompactCounts = hitch.counts
+  end
   hitch.active = true; hitchActive = true
   Private.hitchSpecializationCounts = {player = 0, other = 0, unknown = 0}
   cooldownTiming.Start()
@@ -1337,7 +1745,11 @@ function WeakAuras.ToggleHitchCapture(threshold, quiet, compact)
   hitch.plateUnits, hitch.plateBindings = nil, nil
   wipe(hitch.events)
   wipe(hitch.counts)
-  Private.StopProfileSystem = StopProfileSystemHitch
+  if hitch.compact then
+    Private.StartProfileSystem, Private.StopProfileSystem = phase.start, phase.stop
+  else
+    Private.StopProfileSystem = StopProfileSystemHitch
+  end
   Private.StopProfileAura = StopProfileAuraHitch
   Private.StopProfileUID = StopProfileUIDHitch
   for event in pairs(hitchEvents) do

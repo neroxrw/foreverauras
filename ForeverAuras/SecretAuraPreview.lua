@@ -74,6 +74,30 @@ function Display.PreviewRowLabels(sample, groupFrame, index, limit, data)
   elseif changed then button.faLabelGroup, button.faLabelSlot = groupFrame, slot end
 end
 
+-- Adapted from antonlvovych's #284 for #254. The lookup can fail too.
+-- Ask the object directly: probing IsForbidden may itself be restricted.
+local function CallPreviewAnimation(animation, method)
+  animation[method](animation)
+end
+
+local pendingStops = {}
+local EnsurePreviewRecovery
+local function PreviewAnimation(animation, method)
+  -- A new Play or a successful Stop supersedes any deferred cleanup.
+  pendingStops[animation] = nil
+  local ok, err = pcall(CallPreviewAnimation, animation, method)
+  if ok then return end
+  -- Keep unrelated errors visible to the normal error handler.
+  if issecretvalue(err) then
+    geterrorhandler()("ForeverAuras: preview animation error (restricted details)")
+  elseif type(err) ~= "string" or not err:find("forbidden object", 1, true) then
+    geterrorhandler()(err)
+  elseif method == "Stop" and InCombatLockdown() then
+    pendingStops[animation] = true
+    EnsurePreviewRecovery()
+  end
+end
+
 -- Builds a plain frame with the native button's binding methods. Previews add a
 -- timer on top; Show On: Aura Missing reuses it unanimated for its Missing look,
 -- which must be created in place inside its clip frame (parent).
@@ -103,7 +127,7 @@ function Display.CreateSampleNative(parent)
   -- sample gets no HideSample call: its animations stop from OnHide too, and
   -- play again when it is shown.
   button:SetScript("OnHide", function(self)
-    for animation in pairs(self.faAnimations) do animation:Stop() end
+    for animation in pairs(self.faAnimations) do PreviewAnimation(animation, "Stop") end
     if self.faRowLabels then
       if WeakAuras.IsOptionsOpen() then
         for frame, home in pairs(self.faRowLabels) do if home then frame:Hide() end end
@@ -113,16 +137,16 @@ function Display.CreateSampleNative(parent)
     end
   end)
   button:SetScript("OnShow", function(self)
-    for animation in pairs(self.faAnimations) do animation:Play() end
+    for animation in pairs(self.faAnimations) do PreviewAnimation(animation, "Play") end
     if self.faLabelSlot == "edge" and WeakAuras.IsOptionsOpen() then
       for frame, home in pairs(self.faRowLabels) do if home then frame:Show() end end
     end
   end)
-  function button:AddAuraShownAnimation(animation) self.faAnimations[animation] = true; animation:Play() end
-  function button:RemoveAuraShownAnimation(animation) self.faAnimations[animation] = nil; animation:Stop() end
+  function button:AddAuraShownAnimation(animation) self.faAnimations[animation] = true; PreviewAnimation(animation, "Play") end
+  function button:RemoveAuraShownAnimation(animation) self.faAnimations[animation] = nil; PreviewAnimation(animation, "Stop") end
   -- Samples play a Start animation once, as a newly assigned aura would.
-  function button:AddAuraAssignedAnimation(animation) self.faAnimations[animation] = true; animation:Play() end
-  function button:RemoveAuraAssignedAnimation(animation) self.faAnimations[animation] = nil; animation:Stop() end
+  function button:AddAuraAssignedAnimation(animation) self.faAnimations[animation] = true; PreviewAnimation(animation, "Play") end
+  function button:RemoveAuraAssignedAnimation(animation) self.faAnimations[animation] = nil; PreviewAnimation(animation, "Stop") end
   -- Preview the same Blizzard assets as the native bindings, using a public sample type.
   function button:AddDispelTypeTexture(texture, options)
     if options.style == Enum.CustomAuraButtonDispelTypeTextureStyle.PreserveAsset then
@@ -264,24 +288,33 @@ end
 -- combat is blocked (ADDON_ACTION_BLOCKED: a display unloading on death). Such
 -- a sample goes invisible at once and hides when combat ends.
 local protectedHideFrame
+EnsurePreviewRecovery = function()
+  if protectedHideFrame then return end
+  protectedHideFrame = CreateFrame("Frame")
+  protectedHideFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+  protectedHideFrame:SetScript("OnEvent", function()
+    if InCombatLockdown() then return end
+    for pending in pairs(protectedHides) do
+      pending:Hide()
+      pending:SetAlpha(1)
+    end
+    wipe(protectedHides)
+    -- Hiding the frame normally calls OnHide. Only retry stops still owed,
+    -- including those removed from the button or hidden by a parent.
+    for animation in pairs(pendingStops) do
+      PreviewAnimation(animation, "Stop")
+    end
+  end)
+end
+
 local function HideSample(button)
   ResetRowLabels(button)
-  -- Animations are not protected: they stop even when the hide must wait.
-  for animation in pairs(button.faAnimations or {}) do animation:Stop() end
+  -- Stop accessible animations even when hiding the sample must wait.
+  for animation in pairs(button.faAnimations or {}) do PreviewAnimation(animation, "Stop") end
   if InCombatLockdown() and button:IsProtected() then
     button:SetAlpha(0)
     protectedHides[button] = true
-    if not protectedHideFrame then
-      protectedHideFrame = CreateFrame("Frame")
-      protectedHideFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
-      protectedHideFrame:SetScript("OnEvent", function()
-        for pending in pairs(protectedHides) do
-          pending:Hide()
-          pending:SetAlpha(1)
-        end
-        wipe(protectedHides)
-      end)
-    end
+    EnsurePreviewRecovery()
     return
   end
   protectedHides[button] = nil
@@ -418,6 +451,10 @@ function Display.ShowPreview(region, data, StyleSample)
     Display.FillSampleBindings(button, missingLook and Display.SingleIcon(data) or sample.iconID, sample.name, data, not missingLook, zeroBar)
     if missingLook then Display.StyleMissingIcon(sample, data) end
     -- Shown again after a deferred combat hide (HideSample).
+    -- An alpha-hidden protected sample can be shown again without OnShow.
+    if protectedHides[button] and next(pendingStops) then
+      for animation in pairs(button.faAnimations) do pendingStops[animation] = nil end
+    end
     protectedHides[button] = nil
     button:SetAlpha(1)
     button:Show()
@@ -427,3 +464,4 @@ end
 -- ForeverAuras 1.2.4 (Dan's session-long growth): the file's own tables are memory scan roots (/fa memscan), resolved to the CURRENT table only when the scan runs (Astra's dev.1 review: a saved reference would pin a table a reset has replaced)
 Private.memoryRootAccessors = Private.memoryRootAccessors or {}
 Private.memoryRootAccessors["SecretAuraPreview: protectedHides"] = function() return protectedHides end
+Private.memoryRootAccessors["SecretAuraPreview: pendingStops"] = function() return pendingStops end

@@ -129,6 +129,8 @@ end
 local function CreateNative(owner, initialize, region)
   local native = {owner = owner, region = region or owner}
   local container = CreateFrame("AuraContainer", nil, owner, "CustomAuraContainerTemplate")
+  -- ForeverAuras: takes its turn when a fight starts or ends (SecretAuraTurns.lua).
+  if Private.BlizzardAuraDisplay.TrackTurns then Private.BlizzardAuraDisplay.TrackTurns(container) end
   native.container = container
   container:SetEnabled(false)
   container:SetAllPoints(owner)

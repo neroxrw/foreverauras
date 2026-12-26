@@ -716,6 +716,7 @@ Chillhowl: 3491
       OptionsPrivate.Private.callbacks:RegisterCallback("AboutToDelete", OnAboutToDelete)
       OptionsPrivate.Private.callbacks:RegisterCallback("Rename", OnRename)
       OptionsPrivate.Private.OpenUpdate = OptionsPrivate.OpenUpdate
+      OptionsPrivate.Private.OptionsOpening = OptionsPrivate.OptionsOpening
     end
 
     if(frame and frame:IsVisible()) then
@@ -971,7 +972,48 @@ function OptionsPrivate.DeleteAuras(auras, parents)
   end)
 end
 
+-- ForeverAuras: the first open of a session loads this addon, prepares the
+-- displays that were left out at login and builds the window. All of that in
+-- one click can reach the client's time limit for one script run: the window
+-- did not open. Each of the three gets frames of its own now.
+local opening, ready, whenOpen
+local function OpenStep()
+  if InCombatLockdown() then
+    opening = nil
+    WeakAuras.prettyPrint(L["Options will open after combat ends."])
+    reopenAfterCombat = true
+    return
+  end
+  if not opening.prepared then
+    -- Asked for first, so that it goes on even if the client cuts this run short.
+    C_Timer.After(0, OpenStep)
+    opening.prepared = OptionsPrivate.Private.PrepareDeferredDisplays(30)
+    return
+  end
+  local msg = opening.msg
+  opening, ready = nil, true
+  WeakAuras.ShowOptions(msg)
+end
+
+-- True while the window is on its way. The function given runs once it is open.
+function OptionsPrivate.OptionsOpening(func)
+  if not opening then return false end
+  if func then
+    whenOpen = whenOpen or {}
+    whenOpen[#whenOpen + 1] = func
+  end
+  return true
+end
+
 function WeakAuras.ShowOptions(msg)
+  if not frame and not ready then
+    if not opening then
+      opening = {}
+      C_Timer.After(0, OpenStep)
+    end
+    opening.msg = msg or opening.msg
+    return
+  end
   -- A manual open supersedes any outstanding automatic reopen.
   if reopenAfterCombat then
     loadedFrame:UnregisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
@@ -1062,6 +1104,11 @@ function WeakAuras.ShowOptions(msg)
     frame:ShowTip()
   end
 
+  if whenOpen then
+    local waiting = whenOpen
+    whenOpen = nil
+    for _, func in ipairs(waiting) do xpcall(func, geterrorhandler()) end
+  end
 end
 
 function OptionsPrivate.UpdateOptions()
@@ -1461,6 +1508,8 @@ function OptionsPrivate.IsDisplayPicked(id)
 end
 
 function WeakAuras.PickDisplay(id, tab, noHide)
+  -- Asked for right after the first open, before the window is there.
+  if OptionsPrivate.OptionsOpening(function() WeakAuras.PickDisplay(id, tab, noHide) end) then return end
   frame:PickDisplay(id, tab, noHide)
   OptionsPrivate.UpdateButtonsScroll()
 end

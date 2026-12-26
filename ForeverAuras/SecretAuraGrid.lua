@@ -366,6 +366,8 @@ local function BuildGrid(group, grid, members, groupRegion, restricted)
   -- configuration is retried on the same frame later, not on a new one.
   if not grid.container then
     grid.container = CreateFrame("AuraContainer", nil, groupRegion, "CustomAuraContainerTemplate")
+    -- ForeverAuras: takes its turn when a fight starts or ends (SecretAuraTurns.lua).
+    if Private.BlizzardAuraDisplay.TrackTurns then Private.BlizzardAuraDisplay.TrackTurns(grid.container) end
     grid.madeRestricted, grid.madeAt = restricted, GetTime()
   end
   local container = grid.container

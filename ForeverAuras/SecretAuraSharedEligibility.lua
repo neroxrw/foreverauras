@@ -176,7 +176,7 @@ function Display.SharedRowSpellSelection(trigger)
   return exact and ranks and exact + ranks > 0
 end
 
-local function plainMember(data, reference, pet)
+local function plainMember(data, reference, pet, token)
   if type(data) ~= "table" or data.regionType ~= "icon"
     or effects(data) or type(data.triggers) ~= "table" then return false end
   if (data.width ~= nil and not finite(data.width)) or (data.height ~= nil and not finite(data.height))
@@ -188,7 +188,7 @@ local function plainMember(data, reference, pet)
   local entry = data.triggers[1]
   if type(entry) ~= "table" or type(entry.trigger) ~= "table" then return false end
   local trigger = Display.GetSavedTrigger(data)
-  if trigger ~= entry.trigger or trigger.type ~= "secretAura" or trigger.unit ~= (pet and "pet" or "player")
+  if trigger ~= entry.trigger or trigger.type ~= "secretAura" or trigger.unit ~= (pet and "pet" or token)
     or (trigger.debuffType ~= "HELPFUL" and (pet or trigger.debuffType ~= "HARMFUL"))
     or Display.ShowOn(trigger) ~= "showOnActive" or Display.IsSingle(trigger, data) or Display.UsesSpellList(trigger)
     or trigger.secretUseTotal or trigger.secretUseStacks or trigger.secretGained or trigger.secretTracking
@@ -223,15 +223,28 @@ end
 
 -- A plan contains only public saved configurations. Its owner discards it on
 -- edits, retirement or roster changes. No aura assignment or live geometry is read.
+function Display.CanShareTimerArtwork()
+  return not masque
+end
+
+-- The exceptional leading members still draw themselves. Eligibility of
+-- the trailing lists is as strict as an ordinary shared player row.
+function Display.PopupPlain(data, reference)
+  return not masque and not (data.blizzardAuraDisplay and data.blizzardAuraDisplay.tooltip)
+    and not Display.IconsPerRow(data) and plainMember(data, reference, false, "player")
+end
+
 function Display.SharedRowPlan(group)
   if masque or type(group) ~= "table" or group.regionType ~= "group" or not group.blizzardFlow
     or Display.FlowGrid(group) or group.blizzardFlowFrames ~= nil
     or group.anchorFrameParent or Display.FlowSortMode(group) ~= "none"
-    or not group.blizzardFlowUseLimit or effects(group) then return end
+    or effects(group) then return end
   local growth = Display.FlowGrowthKey(group)
   -- The first icon supplies TOP for a centered row or TOPRIGHT for
   -- a leftward row. Both require a zero gap. Membership uses live load flags.
   local legacy = not Display.FlowGroupOwned(group)
+  local singleLane = not group.blizzardFlowUseLimit
+  if singleLane and legacy then return end
   local left = legacy and growth == "LEFT"
   if legacy and (group.blizzardFlowOrigin ~= nil or (growth ~= "CENTER_HORIZONTAL" and not left)
       or tonumber(group.blizzardFlowSpacing) ~= 0) then return end
@@ -255,11 +268,20 @@ function Display.SharedRowPlan(group)
       externalFrameName = name
     end
   end
-  local cap = tonumber(group.blizzardFlowLimit or 5)
+  local cap = singleLane and 1 or tonumber(group.blizzardFlowLimit or 5)
   local space = tonumber(group.blizzardFlowSpacing or 2)
   if not finite(cap) or cap < 1 or cap > 10 or cap ~= math.floor(cap) or not finite(space) or space < 0 then return end
   local count = denseLength(group.controlledChildren)
   if not count or count < 2 then return end
+  -- A flow reader has one stable token. Changing its occupant never
+  -- changes the identity, order or placement of the subscriber groups.
+  if type(group.controlledChildren[1]) ~= "string" then return end
+  local firstData = WeakAuras.GetData(group.controlledChildren[1])
+  local firstEntries = type(firstData) == "table" and firstData.triggers
+  local firstEntry = type(firstEntries) == "table" and firstEntries[1]
+  local firstTrigger = type(firstEntry) == "table" and firstEntry.trigger
+  local token = type(firstTrigger) == "table" and firstTrigger.unit
+  if token ~= "player" and token ~= "target" and token ~= "focus" then return end
   -- A final pet list can follow a continuous block of player lists.
   -- Both tokens keep their own native readers and their original order.
   local petTail, filtered
@@ -268,13 +290,16 @@ function Display.SharedRowPlan(group)
     if type(id) ~= "string" or indices[id] then return end
     local child = WeakAuras.GetData(id)
     if not child or child.id ~= id or child.parent ~= group.id then return end
-    if legacy and growth == "CENTER_HORIZONTAL" and i == count and count >= 3 then
+    if token == "player" and legacy and growth == "CENTER_HORIZONTAL" and i == count and count >= 3 then
       local last = Display.GetSavedTrigger(child)
       if type(last) == "table" and last.unit == "pet" then petTail = i end
     end
-    local supported, sourceFilter = plainMember(child, left and (members[1] or child), petTail)
+    local supported, sourceFilter = plainMember(child, left and (members[1] or child), petTail, token)
     if not supported then return end
-    filtered = filtered or sourceFilter
+    -- Without a row limit, a cloning member can grow beyond the ten
+    -- prebuilt buttons. Keep that case on its normal independent path.
+    if singleLane and (child.flowOne ~= true or Display.RawMaxAuras(child) ~= 1) then return end
+    filtered = filtered or sourceFilter or token ~= "player"
     if legacy and (child.flowOne or child.selfPoint ~= "CENTER" or child.anchorPoint ~= "CENTER") then return end
     -- The scan decides each child's membership. An inactive slot is
     -- disabled in Blizzard's reader. Its load rules need not match its
@@ -305,7 +330,7 @@ function Display.SharedRowPlan(group)
       end
     end
   end
-  return {group=group, legacy=legacy, petTail=petTail, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
+  return {group=group, unitToken=token, singleLane=singleLane, legacy=legacy, petTail=petTail, members=members, indices=indices, anchorID=anchorID, anchorAncestors=anchorAncestors, externalFrameName=externalFrameName}
 end
 
 function Display.SharedRowMatch(data, plan)

@@ -328,6 +328,8 @@ frame:SetScript("OnEvent", function(_, event, name)
   elseif event == "ADDON_LOADED" and name == "ForeverAurasOptions" then
     if type(WeakAuras.ShowOptions) == "function" then
       hooksecurefunc(WeakAuras, "ShowOptions", function()
+        -- Not open yet: it calls ShowOptions again once it is ready to open.
+        if Private.OptionsOpening and Private.OptionsOpening() then return end
         Private.ExternalDisplayOptionsOpened()
         local optionsFrame = _G.ForeverAurasOptions
         if optionsFrame and not optionsFrame.faExternalDisplayHooked then

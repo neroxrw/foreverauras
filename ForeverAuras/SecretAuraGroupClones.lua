@@ -245,9 +245,40 @@ local function RefreshLabels(region,unit,kind,reads)
     local entry=result.entries[unit]
     if entry and entry.active then RefreshEntryLabels(result,entry,kind,nil,reads) end
   else
+    -- One pure Unit name, already formatted in this roster event. Reuse
+    -- only an identical public rendering on a healthy shared entry. On the
+    -- first miss, take the full path for the rest of the row because a text
+    -- write can edit settings or change another occupant before we get there.
+    local prior, part, realm, colors, index
+    if result.shared and reads and reads.members and not kind and result.rosterDemand.name then
+      local key, field = next(result.rosterFields)
+      if field and field.partKey and not next(result.rosterFields, key) then
+        local sub = result.data.subRegions[key]
+        if not sub[field.abbreviateKey] and not sub[field.padKey] and sub[field.realmKey] ~= "always" then
+          prior, index = reads.members, key
+          part, realm = sub[field.partKey], sub[field.realmKey]
+          if sub[field.colorKey] == "class" then colors = CUSTOM_CLASS_COLORS or RAID_CLASS_COLORS end
+        end
+      end
+    end
     for _,token in ipairs(result.units) do
       local entry=result.entries[token]
-      if entry then RefreshEntryLabels(result,entry,kind,nil,reads) end
+      if entry then
+        local same
+        local identity = prior and prior[token]
+        if identity and identity.generation == reads.generation and identity.label
+          and identity.labelPart == part and identity.labelRealm == realm
+          and (not result.rosterDemand.class or identity.class or identity.isPet)
+          and entry.unit == token and entry.active and entry.labelGeneration == result.generation
+          and not entry.labelPending and not entry.labelPaused and entry.labels and entry.labels[index] == identity.label then
+          local c = colors and identity.class and colors[identity.class]
+          same = identity.labelColor == (c and c.colorStr)
+        end
+        if not same then
+          prior = nil
+          RefreshEntryLabels(result,entry,kind,nil,reads)
+        end
+      end
     end
   end
 end
@@ -1086,7 +1117,7 @@ do
     end
     if s.members[i]~=r.data.id then error("member order changed") end
     s.reason=nil
-    if not pool then active[s.id]=s end
+    if not pool and active[s.id]~=s then active[s.id]=s end
     r.ordinaryEntries,r.entries=r.entries,s.cells[i]
     r.shared,r.selector=s,i
     r.sharedStyle=r.sharedStyle or {}
@@ -1736,7 +1767,20 @@ do
           index=index+1
         end
         e.visit=r.visit
-        Enable(e,shown,replace)
+        -- A full refresh schedules a read of every selector on this host.
+        -- Keep each selector's name and enable work, including retries.
+        -- Record only successful requests on an already active reader.
+        local pass = replace and force ~= true and force.rosterPass
+        local id = pass and force.rosterIDs[unit]
+        local b = e.bucket
+        if id and id ~= "" and shown and e.active and e.enabled and not e.fresh and not e.labelPaused
+          and b.unit == unit and not b.owner.collecting and b.host.faEnabled and b.host.faPending == nil
+          and not restyled and pass == D.CurrentRosterPass() then
+          Enable(e,shown,force.requests[b] ~= id)
+          force.requests[b] = id
+        else
+          Enable(e,shown,replace)
+        end
       end
       if s.cancelled then error("roster changed while binding") end
     end
