@@ -1668,9 +1668,8 @@ L["    #%d no box (not an independent-carrier button); button %s"] = "    #%d �
 L["    events (epoch:event@time, flags at that moment): %s"] = "    이벤트 (에포크:이벤트@시간, 해당 시점 플래그): %s"
 L["FA carriermarks: %s: red pin, cyan member starts, white rings content corners, yellow/orange container TOPLEFT/BOTTOMRIGHT (%d containers), blue native button corners (index below), green box corners (index above; dim = no complete record; %d boxes), magenta translated list ends. %d marker operations failed. Type /fa carriermarks off to remove."] = "FA carriermarks: %s: 빨강 고정점, 청록 구성원 시작점, 흰색 고리 내용 모서리, 노랑/주황 컨테이너 좌상단/우하단(컨테이너 %d개), 파랑 기본 버튼 모서리(아래 번호), 초록 상자 모서리(위 번호; 흐림 = 미완성 기록; 상자 %d개), 자홍 변환된 목록 끝. 표시 작업 %d회 실패. 제거하려면 /fa carriermarks off를 입력하세요."
 L["nothing"] = "없음"
--- Gated row members the row order cannot help (SecretAuraFlow.lua, FlowAfterGateProblem)
+-- Gated row members the row order cannot help (SecretAuraFlow.lua)
 L["This aura's time or stack filter may leave it blank during combat in a Centered row.\n\nChoose another Grow setting, or move this aura out of the group."] = "시간 또는 중첩 필터가 전투 중에 이 오라를 숨길 수 있습니다. 중앙 정렬로 된 확장 방향 설정을 변경하거나 이 그룹에서 해당 위크오라를 제외하세요."
-L["Another aura in this row also uses a time or stack filter. This aura may appear blank or in the wrong place during combat.\n\nMove it to a separate row or group."] = "이 행에서 두개의 오라가 시간이나 중첩 필터를 사용하고 있습니다. 전투 중에 사라지거나 위치가 바뀐다면 오라 하나를 다른 행이나 그룹으로 옮기세요."
 -- Remaining Time on an Icon with no spell selected (BlizzardAuraDisplay.lua, RemainingSelectionProblem)
 L["Remaining Time shows one aura: the first that matches the trigger, and the time window applies to that one only. Select the spell(s) in the trigger so the window applies to the aura you mean."] = "남은 시간 옵션은 오라 중에 맨 앞에 일치하는 것만 확인합니다. 원하는 시간의 주문을 활성 조건에서 선택하세요."
 -- Combat reload: a display set aside until the restrictions end (BlizzardAuraDisplay.lua, AbandonProbeBuild)
@@ -1914,7 +1913,7 @@ L["added"] = "추가됨"
 L["removed"] = "제거됨"
 L["Ticked, this display stays as it is while there is no such unit. Unticked, it is hidden while the unit does not exist."] = "체크하면 해당 유닛이 없어도 현재 디스플레이를 계속 표시합니다. 체크를 끄면 숨깁니다."
 L["While aura restrictions are on the game forbids addon changes to a live aura icon, so while the aura is shown this condition takes effect when the restrictions end. The Missing look is the addon's own and follows it at once. Conditions on the aura itself (Aura Active, Remaining Time, In Pandemic Window, Stack Count, dispel type) are applied by the game and keep working under restrictions."] = "게임이 변경을 제한하고 있으므로 이 조건으로 인해 즉시 오라 없음 아이콘으로 바뀌며 나중에 오라를 활성화시킵니다. 오라 활성화, 남은 시간, 판데믹 구간 내, 중첩 수, 디버프 유형 옵션에 체크한 내역은 계속 작동합니다."
-L["With Total Duration, the stack text (%s) only works with Stack Count =."] = "종 지속시간(= 또는 >=)과 중첩 수를 같이 적용했으므로 중첩 텍스트 %s에도 중첩 수 = 조건을 적용해야 합니다."
+L["With Total Duration, the stack text (%s) only works with Stack Count =."] = "총 지속시간(= 또는 >=)과 중첩 수를 같이 적용했으므로 중첩 텍스트 %s에도 중첩 수 = 조건을 적용해야 합니다."
 L["While Power and Health are secret, their conditions can only change Alpha and Color."] = "게임이 생명력이나 자원을 숨기고 있으므로 이들 조건 설정으로는 투명도 (불투명도 값)와 색상만 변경할 수 있습니다."
 L["|cffffffffNote: Trigger Always Active while the aura is secret|r: the addon cannot read the aura then, so the trigger stays active and Blizzard's own aura display shows or hides the display. Lua conditions on this trigger's aura do not update until the aura is readable again."] = "|cffffffff참고: 오라가 비밀 상태인 동안 항상 활성 조건 유지|r: 이 경우 애드온이 오라를 읽을 수 없으므로 활성 조건이 계속 활성화된 상태로 유지되며, 블리자드 자체 오라 디스플레이가 디스플레이의 표시 여부를 결정합니다. 이 활성 조건의 오라에 대한 Lua 조건은 오라를 다시 읽을 수 있을 때까지 업데이트되지 않습니다."
 L["Which listed aura the display follows while several are up. Remaining times that are secret cannot be compared: an aura with a readable time is preferred, and when aura information is hidden, Blizzard selects the aura shown."] = "일치하는 오라 중에서 선택하세요. 표시되는 타이머가 우선순위를 결정합니다. 게임에서 오라 정보를 숨기면 타이머가 표시할 오라를 선택하게 됩니다."

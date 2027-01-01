@@ -1432,6 +1432,9 @@ do
       m.clip:SetPoint("BOTTOMRIGHT", marker, "TOPLEFT", m.moveX, m.moveY)
       m.clip:SetPoint("TOPLEFT", marker, "TOPLEFT", m.edgeX, m.edgeY)
     else
+      -- ForeverAuras: off the native button for good, a new point alone may not do that (PlaceCellClip).
+      -- If the client refuses the clearing, the two points below still move the clip as they always did.
+      pcall(m.clip.ClearAllPoints, m.clip)
       m.clip:SetPoint("TOPLEFT", m.container, "TOPRIGHT", m.edgeX, m.edgeY)
       m.clip:SetPoint("BOTTOMRIGHT", m.slot, "BOTTOMRIGHT", m.rightX, m.rightY)
     end
@@ -1470,7 +1473,12 @@ do
     if m.restoreReader and m.boundUnit and (m.container.faEnabled ~= true or m.container.faPending ~= nil) then
       if not pcall(m.container.SetEnabled, m.container, true) or not m.container.faEnabled or m.container.faPending ~= nil then return false end
     end
-    if not pcall(SetEdge, m) then return false end
+    if not pcall(SetEdge, m) then
+      -- A pull can lock placement before the scheduled retry. Retry only
+      -- the failed points once on the initial unrestricted handoff.
+      if retry[m] or not m.restoreReader or RestrictionsActive() or WeakAuras.IsOptionsOpen()
+        or not pcall(SetEdge, m) then return false end
+    end
     if m.restoreReader and m.boundUnit and not pcall(m.clip.Show, m.clip) then return false end
     return true
   end
@@ -1493,6 +1501,13 @@ do
     retry[m] = true
     pcall(m.clip.Hide, m.clip)
     Display.NotePendingRelayout(m.reminderRegion)
+    -- ForeverAuras: a single refusal outside a fight would leave it hidden until the end of the next one.
+    -- Tried once more in the next frame. Only the release from a reader (b) asks for that.
+    if b and restore and not RestrictionsActive() and not WeakAuras.IsOptionsOpen() then
+      timer.After(0, function()
+        if retry[m] and m.restoreReader and not m.sharedReminder and not RestrictionsActive() and not WeakAuras.IsOptionsOpen() then Release(m, true) end
+      end)
+    end
     return false
   end
 
@@ -3599,14 +3614,15 @@ end
 -- The glow on the unit frame itself is a second list without the clip
 -- (ConfigureUnitGlow): it would light up for every candidate, also a wrong one.
 function Display.FrameGlowProblem(data)
-  if Display.FrameAnchorType(data) == "UNITFRAME" and data.blizzardAuraDisplay and data.blizzardAuraDisplay.unitGlow then
+  if data.blizzardAuraDisplay and data.blizzardAuraDisplay.unitGlow and Display.FrameAnchorType(data) == "UNITFRAME" then
     return L["Glow Anchored Unit Frame can't be combined with Total Duration = or >= or Stack Count."]
   end
 end
 
 -- Why the gate cannot be drawn for this display, or nil.
 local function GateProblem(data, trigger)
-  if (Display.FrameAnchorType(data) == "UNITFRAME" or Display.FrameAnchorType(data) == "NAMEPLATE")
+  local anchor = Display.FrameAnchorType(data)
+  if (anchor == "UNITFRAME" or anchor == "NAMEPLATE")
     and not Display.GateOnFrames(data, trigger) then
     return L["Total Duration = and >= can't anchor to unit frames or nameplates."]
   end
@@ -3847,7 +3863,10 @@ end
 -- True when a gate (Total Duration, Remaining Time or Stack Count) picks among
 -- stacked candidates, so the list keeps a fixed spot instead of growing.
 function Display.UsesGate(data)
-  return Display.DurationGate(data) ~= nil or Display.RemainingGateRange(data) ~= nil or Display.StackGate(data) ~= nil
+  local trigger = Display.GetTrigger(data)
+  if not trigger then return false end
+  return Display.DurationGate(data, trigger) ~= nil or Display.RemainingGateRange(data, trigger) ~= nil
+    or Display.StackGate(data, trigger) ~= nil
 end
 
 -- How far the gate clip reaches past the icon: room for the border, glows and

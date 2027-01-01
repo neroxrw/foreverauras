@@ -1255,7 +1255,9 @@ end
 -- Used for the load function, could be simplified a bit
 -- It used to be also used for the generic trigger system
 local function ConstructFunction(prototype, trigger, skipOptional)
-  local input = {"event"};
+  -- The level can change inside a nested scan and the assigned role is
+  -- resolved lazily. Keep those first and forward the rest as one snapshot.
+  local input = {"event", "level", "assignedRole"}
   local required = {};
   local tests = {};
   local debug = {};
@@ -1273,7 +1275,7 @@ local function ConstructFunction(prototype, trigger, skipOptional)
     local enable = EvalBooleanArg(arg.enable, trigger, true)
     local init = arg.init
     local name = arg.name;
-    if(arg.init == "arg") then
+    if arg.init == "arg" and name ~= "level" and name ~= "assignedRole" then
       tinsert(input, name);
     end
 
@@ -1377,8 +1379,12 @@ local function ConstructFunction(prototype, trigger, skipOptional)
 end
 
 function WeakAuras.GetActiveConditions(id, cloneId)
-  triggerState[id].activatedConditions[cloneId] = triggerState[id].activatedConditions[cloneId] or {};
-  return triggerState[id].activatedConditions[cloneId];
+  local active = triggerState[id].activatedConditions
+  local current = active[cloneId]
+  if current then return current end
+  current = {}
+  active[cloneId] = current
+  return current
 end
 
 local function LoadCustomActionFunctions(data)
@@ -2261,6 +2267,7 @@ local function PrewarmRegions()
         -- The group has grown since its lists were made (TopUp below).
         xpcall(Private.BlizzardAuraDisplay.TopUp, geterrorhandler(), region, WeakAuras.GetData(id))
       end
+      xpcall(Private.triggerTypes.secretAura.WarmUp, geterrorhandler(), id)
       Private.StopProfileSystem("load: prewarm regions")
     end
     if debugprofilestop() - started > PREWARM_BUDGET then return end
@@ -2855,216 +2862,199 @@ do -- Scope the load scanner's traversal helpers to this block.
 -- (AuraEnvironment.lua, the function cache). Within one scan it gets the same
 -- arguments each time, so it is asked once and not once per display.
 local spareAnswers, scans = {}, 0
+local scanAt -- the display that was asked last, to go on behind it after an error
 -- A load flag that is set while a scan runs counts for the rest of it.
 function Private.ForgetLoadAnswers() scans = scans + 1 end
+-- parents[group] = the display that changed: a witness for ScanForLoadsGroup.
 local function MarkLoadParents(data, parents)
+  local displays, witness = db.displays, data.id
   while data.parent do
-    data = WeakAuras.GetData(data.parent)
+    data = displays[data.parent]
     if not data then return end
-    parents[data.id] = true
+    parents[data.id] = witness
   end
 end
 
 -- The protected scan uses a stable function. Passing the current snapshot
 -- avoids closing over dozens of locals on every event and every paced batch.
-local function CheckLoadConditions(
-    toCheck, parentsToCheck, event, pacing, accepted, carried, inCombat, alive, inEncounter,
-    warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive,
-    specId, player, realm, guild, race, faction, effectiveLevel, role, position, group, groupSize,
-    raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
-    difficultyIndex, affixes)
-  local changed, deferred = 0, 0
+local function CheckLoadConditions(toCheck, parentsToCheck, event, pacing, accepted, carried,
+    addonRestrictionsActive, instanceId, ...)
+  local deferred = 0
   local needsRow
-  local shouldBeLoaded, couldBeLoaded, assignedRole
+  local assignedRole
   -- A scan started from within this one takes a table of its own.
   local answers = spareAnswers or {}
   spareAnswers = nil
   scans = scans + 1
   local scan = scans
-  for id in pairs(toCheck) do
+  -- The tables of the queue stay the same for the session, they are only emptied.
+  local paced, measured = Private.pacedLoads, Private.loadAllocation
+  local queued, leaving, owed = paced.queued, paced.leaving, paced.owed
+  local displays, regions = db.displays, Private.regions
+  for id in next, toCheck, scanAt do
     -- What that other scan found out or loaded can change the answers. The
     -- per display measurement (/fa loadmem) wants every call.
-    if scan ~= scans or Private.loadAllocation then wipe(answers); scan = scans end
-    local data = WeakAuras.GetData(id)
-    if (data and not data.controlledChildren) then
-      local loadFunc = loadFuncs[id];
-      local loadOpt = loadFuncsForOptions[id];
+    if scan ~= scans or measured then wipe(answers); scan = scans end
+    local data = displays[id]
+    if data and not data.controlledChildren then
       -- ForeverAuras: a display waiting for a paced load is decided here;
       -- its own batch (running) takes it out of the queue, and so does any
       -- scan that finds it not loadable (below). Another scan that finds it
       -- loadable leaves it waiting (kept, below).
-      local paced = Private.pacedLoads
-      local waiting = paced.queued[id] == true
-      if waiting and paced.running then paced.queued[id] = nil; waiting = false end
+      local waiting = queued[id] == true
+      if waiting and paced.running then queued[id] = nil; waiting = false end
       -- ForeverAuras: /fa loadmem measures each display's conditions.
       local rowStart, rowMem
-      if Private.loadAllocation then rowStart, rowMem = debugprofilestop(), collectgarbage("count") end
-      if assignedRole == nil and data.load and data.load.use_assignedRole ~= nil then
-        local ok, value = pcall(UnitGroupRolesAssigned, "player")
-        -- NONE is an actual game result. Keep an unavailable role distinct.
-        assignedRole = ok and not issecretvalue(value) and value or false
-      end
-      local answer
+      if measured then rowStart, rowMem = debugprofilestop(), collectgarbage("count") end
+      local shouldBeLoaded, couldBeLoaded
+      local loadFunc, loadOpt = loadFuncs[id], loadFuncsForOptions[id]
       if loadFunc and not sessionExcluded[id] then
-        answer = answers[loadFunc]
-        if answer == nil then
-          answer = loadFunc("ScanForLoads_Auras", inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes) or false
-          answers[loadFunc] = answer
+        shouldBeLoaded = answers[loadFunc]
+        if shouldBeLoaded == nil then
+          scanAt = id
+          -- Displays that share this function ask for the role or none of them does.
+          if assignedRole == nil and data.load and data.load.use_assignedRole ~= nil then
+            local ok, value = pcall(UnitGroupRolesAssigned, "player")
+            -- NONE is an actual game result. Keep an unavailable role distinct.
+            assignedRole = ok and not issecretvalue(value) and value or false
+          end
+          shouldBeLoaded = loadFunc("ScanForLoads_Auras", playerLevel, assignedRole, ...) or false
+          answers[loadFunc] = shouldBeLoaded
         end
       end
-      shouldBeLoaded = answer
       -- The options check only distinguishes inactive displays. An eligible display
       -- already has its load state decided, even when it is waiting for its batch.
-      answer = nil
       if not shouldBeLoaded and loadOpt then
-        answer = answers[loadOpt]
-        if answer == nil then
-          answer = loadOpt("ScanForLoads_Auras",   inCombat, alive, inEncounter, warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive, specId, player, realm, guild, race, faction, playerLevel, effectiveLevel, role, assignedRole, position, group, groupSize, raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty, difficultyIndex, affixes) or false
-          answers[loadOpt] = answer
+        couldBeLoaded = answers[loadOpt]
+        if couldBeLoaded == nil then
+          scanAt = id
+          couldBeLoaded = loadOpt("ScanForLoads_Auras", playerLevel, assignedRole, ...) or false
+          answers[loadOpt] = couldBeLoaded
         end
       end
-      couldBeLoaded = answer
-      if Private.loadAllocation then
+      if measured then
         -- Measured before the row's own table is made (rc.42 review).
         local rowMs, rowKB = debugprofilestop() - rowStart, collectgarbage("count") - rowMem
-        Private.loadAllocation[id] = {ms = rowMs, kb = rowKB}
+        measured[id] = {ms = rowMs, kb = rowKB}
       end
 
-      -- ForeverAuras: an event owed to a deferred display is kept only if it
-      -- loads now (GenericTrigger.LoadDisplays delivers it).
-      if not (shouldBeLoaded and not loaded[id]) then
-        if paced.owed[id] then paced.owed[id] = nil end
-        if waiting then paced.queued[id] = nil; waiting = false end
+      local was = loaded[id]
+      if not shouldBeLoaded or was then
+        -- ForeverAuras: an event owed to a deferred display is kept only if it
+        -- loads now (GenericTrigger.LoadDisplays delivers it).
+        if owed[id] then owed[id] = nil end
+        if waiting then queued[id] = nil end
       end
-
-      -- ForeverAuras: beyond the first few, a paced scan leaves the display
-      -- for a later frame (no region is built for it now); a display already
-      -- waiting is left to its batch by any other scan.
-      local pacedAway = false
-      if shouldBeLoaded and not loaded[id] then
-        local over = pacing and accepted >= paced.frameLimit
-        if over and event == "WA_SECRET_STATE_UPDATE" and not paced.deciding then
-          local mode = loadEvents.SCAN_ALL and loadEvents.SCAN_ALL[id]
-          -- Missing icons can tie the next child's anchor to a restricted
-          -- button. Commit affected player rows together on this scan.
-          local display = Private.BlizzardAuraDisplay
-          local group = addonRestrictionsActive and display and display.FlowGroup(data)
-          if group and not group.blizzardFlowFrames and not display.FlowGrid(group)
-             and display.Enabled(data) then
-            local trigger = display.GetTrigger(data)
-            if trigger and trigger.unit == "player" then
-              needsRow = needsRow or {}
-              if needsRow[group] == nil then
-                needsRow[group] = false
-                for _, childID in ipairs(group.controlledChildren or {}) do
-                  local child = WeakAuras.GetData(childID)
-                  local t = child and display.GetTrigger(child)
-                  if t and display.ShowOn(t) == "showOnMissing" then needsRow[group] = true; break end
-                end
-              end
-              if needsRow[group] then over = false end
-            end
-          end
-          if over and type(mode) == "table" then
-            -- A new listener must register before an event can wake it. Once its
-            -- events are known use the existing wake-up path from PutOff.
-            if not mode[1] or mode[event] then
-              over = false
-            else
-              paced.watch = paced.watch or {}
-              for key in pairs(mode) do
-                if key ~= 1 then
-                  local ids = paced.watch[key] or {}
-                  ids[id] = true
-                  paced.watch[key] = ids
-                end
-              end
-            end
-          end
-        end
-        if over then
-          pacedAway = true
-          deferred = deferred + 1
-          paced.Defer(id, pacing)
-        elseif paced.later and paced.later[id] then
-          pacedAway = true
-          deferred = deferred + 1
-          paced.Defer(id, paced.laterArgs)
-        elseif waiting and not pacing then
-          pacedAway = true
-          paced.Owe(id, carried)
-
-
-          if not paced.scheduled then deferred = deferred + 1 end
-        elseif waiting then
-          paced.queued[id] = nil
-        end
-      end
-      if pacedAway then
-        MarkLoadParents(data, parentsToCheck)
-      end
-
-      if(shouldBeLoaded and not loaded[id] and not pacedAway) then
-        changed = changed + 1;
-        toLoad[id] = true;
-        accepted = accepted + 1
-        if pacing then Private.pacedLoads.frameAccepted = accepted end
-        -- ForeverAuras: timed apart from the load functions, to tell a slow
-        -- load condition from the regions built for auras loading now; both
-        -- counted for /fa phitch ("display loaded", "region created"), and
-        -- the scan that loaded it is named in a capture.
-
-
-        if not WeakAuras.GetRegion(id) then  end
-        Private.StartProfileSystem("load: ensure regions")
-        local trace = false
-        Private.EnsureRegion(id)
-
-        Private.StopProfileSystem("load: ensure regions")
-        MarkLoadParents(data, parentsToCheck)
-      end
-
-      -- ForeverAuras: after a fight a display goes when its turn comes (Leave).
-      local stays = false
       if shouldBeLoaded then
-        paced.leaving[id] = nil
-      elseif (loaded[id] or runtimeActiveDisplays[id]) and (paced.deciding == "all" or paced.leaving[id] and not paced.deciding and not paced.settles) then
-        stays = true
-        paced.Leave(id)
-        deferred = deferred + 1
+        if leaving[id] then leaving[id] = nil end
+        -- One that is loaded already stays as it is. Most are.
+        if not was then
+          -- ForeverAuras: beyond the first few, a paced scan leaves the display
+          -- for a later frame (no region is built for it now); a display already
+          -- waiting is left to its batch by any other scan.
+          local pacedAway = false
+          local over = pacing and accepted >= paced.frameLimit
+          if over and event == "WA_SECRET_STATE_UPDATE" and not paced.deciding then
+            local mode = loadEvents.SCAN_ALL and loadEvents.SCAN_ALL[id]
+            -- Missing icons can tie the next child's anchor to a restricted
+            -- button. Commit affected player rows together on this scan.
+            local display = Private.BlizzardAuraDisplay
+            local group = addonRestrictionsActive and display and display.FlowGroup(data)
+            if group and not group.blizzardFlowFrames and not display.FlowGrid(group)
+               and display.Enabled(data) then
+              local trigger = display.GetTrigger(data)
+              if trigger and trigger.unit == "player" then
+                needsRow = needsRow or {}
+                if needsRow[group] == nil then
+                  needsRow[group] = false
+                  for _, childID in ipairs(group.controlledChildren or {}) do
+                    local child = WeakAuras.GetData(childID)
+                    local t = child and display.GetTrigger(child)
+                    if t and display.ShowOn(t) == "showOnMissing" then needsRow[group] = true; break end
+                  end
+                end
+                if needsRow[group] then over = false end
+              end
+            end
+            if over and type(mode) == "table" then
+              -- A new listener must register before an event can wake it. Once its
+              -- events are known use the existing wake-up path from PutOff.
+              if not mode[1] or mode[event] then
+                over = false
+              else
+                paced.watch = paced.watch or {}
+                for key in pairs(mode) do
+                  if key ~= 1 then
+                    local ids = paced.watch[key] or {}
+                    ids[id] = true
+                    paced.watch[key] = ids
+                  end
+                end
+              end
+            end
+          end
+          if over then
+            pacedAway = true
+            deferred = deferred + 1
+            paced.Defer(id, pacing)
+          elseif paced.later and paced.later[id] then
+            pacedAway = true
+            deferred = deferred + 1
+            paced.Defer(id, paced.laterArgs)
+          elseif waiting and not pacing then
+            pacedAway = true
+            paced.Owe(id, carried)
+            if not paced.scheduled then deferred = deferred + 1 end
+          elseif waiting then
+            queued[id] = nil
+          end
+          if not pacedAway then
+            toLoad[id] = true
+            accepted = accepted + 1
+            if pacing then paced.frameAccepted = accepted end
+            -- ForeverAuras: timed apart from the load functions, to tell a slow
+            -- load condition from the regions built for auras loading now.
+            Private.StartProfileSystem("load: ensure regions")
+            scanAt = id
+            Private.EnsureRegion(id)
+            Private.StopProfileSystem("load: ensure regions")
+          end
+          MarkLoadParents(data, parentsToCheck)
+          loaded[id] = not pacedAway
+        end
       else
-        paced.leaving[id] = nil
-      end
-
-      if((loaded[id] or runtimeActiveDisplays[id]) and not shouldBeLoaded and not stays) then
-        toUnload[id] = true;
-        changed = changed + 1;
-
-        -- ForeverAuras (1.3.6-dev.17, diagnostic, Astra's combat-start question): which displays, capture only
-
-        MarkLoadParents(data, parentsToCheck)
-      end
-      if stays then
-        -- Still there and still counted as loaded.
-      elseif(shouldBeLoaded and not pacedAway) then
-        loaded[id] = true;
-      elseif(couldBeLoaded or pacedAway) then
-        loaded[id] = false;
-        -- ForeverAuras: its region is made ahead of time (PrewarmRegions);
-        -- a paced display's is made when its batch loads it.
-        -- Only a display that makes its lists ahead of time waits for its instance.
-        -- A spell tracker makes none before it is shown. Its row has to know it
-        -- before a fight, one that is new in there stays away until the end.
-        if not pacedAway and not WeakAuras.GetRegion(id)
-          and (not Private.LoadsInOtherInstance(data.load, instanceId) or Private.BlizzardAuraDisplay.ListsWhenShown(data)) then QueuePrewarm(id) end
-      else
-        loaded[id] = nil;
+        local running = was or runtimeActiveDisplays[id]
+        -- ForeverAuras: after a fight a display goes when its turn comes (Leave).
+        if running and (paced.deciding == "all" or leaving[id] and not paced.deciding and not paced.settles) then
+          -- Still there and still counted as loaded.
+          paced.Leave(id)
+          deferred = deferred + 1
+        else
+          if leaving[id] then leaving[id] = nil end
+          if running then
+            toUnload[id] = true
+            MarkLoadParents(data, parentsToCheck)
+          end
+          if couldBeLoaded then
+            if was ~= false then loaded[id] = false end
+            -- ForeverAuras: its region is made ahead of time (PrewarmRegions);
+            -- a paced display's is made when its batch loads it.
+            -- Only a display that makes its lists ahead of time waits for its instance.
+            -- A spell tracker makes none before it is shown. Its row has to know it
+            -- before a fight, one that is new in there stays away until the end.
+            local entry = regions[id]
+            if not (entry and entry.region)
+              and (not Private.LoadsInOtherInstance(data.load, instanceId) or Private.BlizzardAuraDisplay.ListsWhenShown(data)) then QueuePrewarm(id) end
+          elseif was ~= nil then
+            loaded[id] = nil
+          end
+        end
       end
     end
   end
   wipe(answers)
   spareAnswers = answers
-  return changed, deferred
+  return deferred
 end
 
 function scanForLoadsImpl(toCheck, event, arg1, ...)
@@ -3185,24 +3175,42 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
   -- condition left the memo open, and a stale answer served until the next
   -- scan).
   Private.SpellKnownMemo(true)
-  Private.pacedLoads.settles = settles
-  local conditionsOk, changed, deferred = pcall(CheckLoadConditions,
-    toCheck, parentsToCheck, event, pacing, accepted, carried, inCombat, alive, inEncounter,
-    warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive,
-    specId, player, realm, guild, race, faction, effectiveLevel, role, position, group, groupSize,
-    raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
-    difficultyIndex, affixes)
-  Private.pacedLoads.settles = nil
+  local generation, paced = Private.dataGeneration, Private.pacedLoads
+  paced.settles = settles
+  -- One display that cannot be decided is reported and stays as it is, and the scan goes on behind it.
+  -- Those before it count as loaded already, so they have to load, and those behind it would stay
+  -- away as long as it fails.
+  local outerAt, failed, from, ok, deferred = scanAt, false, nil, nil, nil
+  scanAt = nil
+  repeat
+    from = scanAt
+    ok, deferred = pcall(CheckLoadConditions,
+      toCheck, parentsToCheck, event, pacing, accepted, carried, addonRestrictionsActive, instanceId,
+      inCombat, alive, inEncounter,
+      warmodeActive, inPetBattle, vehicle, vehicleUi, dragonriding, mounted, addonRestrictionsActive,
+      specId, player, realm, guild, race, faction, effectiveLevel, role, position, group, groupSize,
+      raidMemberType, zone, zoneId, zonegroupId, instanceId, minimapText, encounter_id, size, difficulty,
+      difficultyIndex, affixes)
+    if not ok then
+      failed = true
+      geterrorhandler()(deferred)
+      if scanAt and not loaded[scanAt] then toLoad[scanAt] = nil end
+      if pacing then accepted = paced.frameAccepted end
+    end
+  until ok or scanAt == from
+  scanAt = outerAt
+  paced.settles = nil
   Private.SpellKnownMemo(false)
   Private.StopProfileSystem("load: conditions")
-  if not conditionsOk then error(changed, 0) end
+  -- What was put into the queue before a failure has to have its turn as well.
+  if failed then deferred = (#paced.queue > 0 or #paced.leave > 0) and 1 or 0 end
 
   -- ForeverAuras: the deferred displays are re-checked over the next frames.
   if deferred > 0 then
-    Private.pacedLoads.Schedule(pacing or Private.pacedLoads.laterArgs or Private.pacedLoads.args)
+    paced.Schedule(pacing or paced.laterArgs or paced.args)
   end
 
-  if(changed > 0 and not paused) then
+  if((next(toLoad) or next(toUnload)) and not paused) then
     -- Dynamic groups holding the displays that load or unload sort and
     -- position their children once, after the whole batch, instead of once
     -- per child (entering or leaving combat can change dozens of children).
@@ -3214,6 +3222,10 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
         suspendedGroups[#suspendedGroups + 1] = parentRegion
       end
     end
+    -- What a Dynamic Group shows when it goes on is bound by that (Display.FinishLoading).
+    local modern = Private.BlizzardAuraDisplay
+    local outer, late = modern.lateBinds, suspendedGroups[1] and {} or nil
+    modern.lateBinds = late
     -- Protected so a failing display cannot leave its group suspended.
     local started = Private.pacedLoads.running and debugprofilestop()
     local ok, err = pcall(function(...)
@@ -3227,15 +3239,16 @@ function scanForLoadsImpl(toCheck, event, arg1, ...)
       Private.FinishLoadUnload();
       Private.StopProfileSystem("load: finish")
     end, ...)
-    for _, parentRegion in ipairs(suspendedGroups) do
-      parentRegion:Resume()
-    end
+    modern.lateBinds = outer
+    -- One that fails must not keep the others waiting, nor the displays to be bound.
+    Private.ResumeGroups(suspendedGroups)
+    if late and late[1] then modern.FinishLateBinds(late) end
     if started then Private.pacedLoads.took = (Private.pacedLoads.took or 0) + debugprofilestop() - started end
     if not ok then error(err, 0) end
   end
 
   Private.StartProfileSystem("load: groups")
-  Private.ScanForLoadsGroup(parentsToCheck)
+  Private.ScanForLoadsGroup(parentsToCheck, generation)
   Private.StopProfileSystem("load: groups")
   Private.StartProfileSystem("load: callbacks")
   Private.callbacks:Fire("ScanForLoads")
@@ -3261,12 +3274,16 @@ local function GroupLeafLoadState(data)
   return state
 end
 
-function Private.ScanForLoadsGroup(toCheck)
-  for id in pairs(toCheck) do
+-- generation: from a load scan, which names a display in each group that has changed. If
+-- that one is loaded or could be, so is its group, as the search below would stop at any
+-- such display. It only counts while no aura was saved or moved since (dataGeneration).
+function Private.ScanForLoadsGroup(toCheck, generation)
+  local known = generation ~= nil and generation == Private.dataGeneration
+  for id, witness in pairs(toCheck) do
     local data = WeakAuras.GetData(id)
     if(data.controlledChildren) then
       if(#data.controlledChildren > 0) then
-        local any_loaded = GroupLeafLoadState(data)
+        local any_loaded = known and loaded[witness] ~= nil or GroupLeafLoadState(data)
         if any_loaded then
           Private.EnsureRegion(id)
         end
@@ -3843,7 +3860,7 @@ function Private.LoadDisplays(toLoad, ...)
     loadingDisplays[id] = true
     runtimeActiveDisplays[id] = true
     local uid = WeakAuras.GetData(id).uid
-    Private.RegisterForGlobalConditions(uid);
+    xpcall(Private.RegisterForGlobalConditions, geterrorhandler(), uid);
     -- The per-aura state tables are emptied and kept rather than replaced: a
     -- combat change loads dozens of auras in one frame.
     local state = triggerState[id]
@@ -3862,7 +3879,8 @@ function Private.LoadDisplays(toLoad, ...)
     -- Profiling breakdown per trigger system (no cost unless profiling runs).
     local label = "load: " .. tostring(triggerSystemNames[triggerSystem] or index)
     Private.StartProfileSystem(label)
-    triggerSystem.LoadDisplays(toLoad, ...);
+    -- A display that fails in one of them has triggers, and others behind it, in the next one.
+    xpcall(triggerSystem.LoadDisplays, geterrorhandler(), toLoad, ...);
     Private.StopProfileSystem(label)
   end
   Private.StartProfileSystem("load: environments")
@@ -3876,7 +3894,9 @@ function Private.LoadDisplays(toLoad, ...)
 end
 
 do
-local faWithoutLists = setmetatable({}, {__mode = "kv"})
+-- The displays known to have no lists, for the aura data of this moment (dataGeneration).
+local faWithoutLists, faWithoutListsAt = setmetatable({}, {__mode = "kv"}), nil
+local PutAway -- takes one display off the screen
 
 function Private.UnloadDisplays(toUnload, ...)
   for id in pairs(toUnload) do
@@ -3893,61 +3913,66 @@ function Private.UnloadDisplays(toUnload, ...)
       if native and native.instanceQueue and native.instanceQueue.background then QueuePrewarm(id) end
     end
 
-    if wasActive then
-      local trace = false
+    -- ForeverAuras (1.4.86-dev.3): only what is still active needs the call.
+    if wasActive and runtimeActiveAuraEnvironments[id] then
       Private.DeactivateAuraEnvironmentLifecycle(id)
 
     end
   end
   for _, triggerSystem in pairs(triggerSystems) do
-    triggerSystem.UnloadDisplays(toUnload, ...);
+    xpcall(triggerSystem.UnloadDisplays, geterrorhandler(), toUnload, ...);
   end
 
-  for id in pairs(toUnload) do
-    local trace = false
-    if triggerState[id] then
-      for i = 1, triggerState[id].numTriggers do
-        if (triggerState[id][i]) then
-          wipe(triggerState[id][i])
-        end
-      end
-      triggerState[id].show = nil
-    end
+  if faWithoutListsAt ~= Private.dataGeneration then
+    wipe(faWithoutLists)
+    faWithoutListsAt = Private.dataGeneration
+  end
+  -- Each for itself: one that fails must not leave the ones behind it on the screen.
+  for id in pairs(toUnload) do xpcall(PutAway, geterrorhandler(), id) end
+end
 
-    if (timers[id]) then
-      for _, trigger in pairs(timers[id]) do
-        for _, record in pairs(trigger) do
-          Private.ReleaseAutoHideRecord(record)
-        end
-      end
-      timers[id] = nil;
-    end
-
-    local uid = WeakAuras.GetData(id).uid
-    Private.UnloadConditions(uid)
-
-    -- ForeverAuras: a display without an Aura (Modern) trigger has no lists to let go. It
-    -- goes through all of that once, for what an earlier version of it may have left, and
-    -- not each time. A fight starts with dozens of such displays unloading.
-    local region, modern, data = Private.regions[id].region, Private.BlizzardAuraDisplay, WeakAuras.GetData(id)
-    if region.blizzardAuraDisplay or modern.Enabled(data) then
-      faWithoutLists[region] = nil
-      modern.Release(region)
-    elseif faWithoutLists[region] ~= data then
-      modern.Release(region)
-      faWithoutLists[region] = data
-    end
-    region:Collapse();
-    Private.CollapseAllClones(id);
-
-    -- Even though auras are collapsed, their finish animation can be running
-    Private.CancelAnimation(Private.regions[id].region, true, true, true, true, true, true)
-    if clones[id] then
-      for _, region in pairs(clones[id]) do
-        Private.CancelAnimation(region, true, true, true, true, true, true)
+function PutAway(id)
+  local modern, displays, regions = Private.BlizzardAuraDisplay, db.displays, Private.regions
+  -- ForeverAuras (1.4.86-dev.3): the state and the settings are looked up once.
+  local state, data = triggerState[id], displays[id]
+  if state then
+    for i = 1, state.numTriggers do
+      if (state[i]) then
+        wipe(state[i])
       end
     end
+    state.show = nil
+  end
 
+  if (timers[id]) then
+    for _, trigger in pairs(timers[id]) do
+      for _, record in pairs(trigger) do
+        Private.ReleaseAutoHideRecord(record)
+      end
+    end
+    timers[id] = nil;
+  end
+
+  Private.UnloadConditions(data.uid)
+
+  -- ForeverAuras: a display without an Aura (Modern) trigger has no lists to let go. It
+  -- goes through all of that once, for what an earlier version of it may have left, and
+  -- not each time. A fight starts with dozens of such displays unloading.
+  local region = regions[id].region
+  if region.blizzardAuraDisplay or faWithoutLists[region] ~= data then
+    modern.Release(region)
+    faWithoutLists[region] = not (region.blizzardAuraDisplay or modern.Enabled(data)) and data or nil
+  end
+  region:Collapse();
+  -- Even though auras are collapsed, their finish animation can be running
+  local copies = clones[id]
+  if copies and next(copies) then Private.CollapseAllClones(id) end
+  Private.CancelAnimation(regions[id].region, true, true, true, true, true, true)
+  copies = clones[id]
+  if copies and next(copies) then
+    for _, region in pairs(copies) do
+      Private.CancelAnimation(region, true, true, true, true, true, true)
+    end
   end
 end
 
@@ -5205,6 +5230,9 @@ function pAdd(data, simpleChange)
       for _, triggerSystem in pairs(triggerSystems) do
         triggerSystem.Add(data);
       end
+      -- ForeverAuras: from here on the new settings count (db.displays, the trigger that draws).
+      -- What was derived from the old ones since the start of this is out of date.
+      Private.InvalidateDataCopies()
 
       local loadFuncStr, events, needsOptionsPass = ConstructFunction(load_prototype, data.load);
       Private.IndexDisplayLoadEvents(id, data.load, events, data)
@@ -7920,6 +7948,12 @@ function Private.AnyEveryFrameFormatters(textStr, everyFrameFormatters)
   end
 end
 
+-- Dynamic conditions already know the ID and need both pieces together.
+function Private.GetShownTriggerStates(id)
+  local active = triggerState[id]
+  if active and active.show then return active.activeStates end
+end
+
 function Private.IsAuraActive(uid)
   local id = Private.UIDtoID(uid)
   local active = triggerState[id];
@@ -8231,17 +8265,23 @@ function Private.ensurePRDFrame()
 
   personalRessourceDisplayFrame.OptionsClosed = function()
     personalRessourceDisplayFrame:SetScale(1);
-    local frame = C_NamePlate.GetNamePlateForUnit("player");
-    if (frame) then
-      if (Plater and frame.unitFrame.PlaterOnScreen) then
-        personalRessourceDisplayFrame:Attach(frame, frame.unitFrame.healthBar, frame.unitFrame.powerBar);
-      elseif (frame.kui and frame.kui.bg and frame.kui:IsShown()) then
-        personalRessourceDisplayFrame:Attach(frame.kui, frame.kui.bg, frame.kui.bg);
-      elseif (ElvUIPlayerNamePlateAnchor) then
-        personalRessourceDisplayFrame:Attach(ElvUIPlayerNamePlateAnchor, ElvUIPlayerNamePlateAnchor, ElvUIPlayerNamePlateAnchor);
-      else
-        personalRessourceDisplayFrame:Attach(frame, frame.UnitFrame.healthBar, NamePlateDriverFrame.classNamePlatePowerBar);
-      end
+    -- Keep custom player plates when present. Forever's built-in resource
+    -- display can exist without a player nameplate. Parenting the proxy to
+    -- the HUD follows its position and visibility without an update loop.
+    local frame = C_NamePlate and C_NamePlate.GetNamePlateForUnit and C_NamePlate.GetNamePlateForUnit("player")
+    if frame and frame.IsForbidden and frame:IsForbidden() then frame = nil end
+    local hud = PersonalResourceDisplayFrame
+    if frame and Plater and frame.unitFrame and frame.unitFrame.PlaterOnScreen
+        and frame.unitFrame.healthBar and frame.unitFrame.powerBar then
+      personalRessourceDisplayFrame:Attach(frame, frame.unitFrame.healthBar, frame.unitFrame.powerBar)
+    elseif frame and frame.kui and frame.kui.bg and frame.kui:IsShown() then
+      personalRessourceDisplayFrame:Attach(frame.kui, frame.kui.bg, frame.kui.bg)
+    elseif frame and ElvUIPlayerNamePlateAnchor then
+      personalRessourceDisplayFrame:Attach(ElvUIPlayerNamePlateAnchor, ElvUIPlayerNamePlateAnchor, ElvUIPlayerNamePlateAnchor)
+    elseif hud and not (hud.IsForbidden and hud:IsForbidden()) then
+      personalRessourceDisplayFrame:Attach(hud, hud, hud)
+    elseif frame and frame.UnitFrame and frame.UnitFrame.healthBar and NamePlateDriverFrame and NamePlateDriverFrame.classNamePlatePowerBar then
+      personalRessourceDisplayFrame:Attach(frame, frame.UnitFrame.healthBar, NamePlateDriverFrame.classNamePlatePowerBar)
     else
       personalRessourceDisplayFrame:Detach();
       personalRessourceDisplayFrame:Hide();

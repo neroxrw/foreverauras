@@ -213,6 +213,29 @@ end
 
 local AbbreviateNumbers = AbbreviateNumbers
 
+-- A protected percentage cannot be rounded up by Lua. Ask the same
+-- built-in unit source to apply a public step curve, once per text update.
+-- Keep exact multiples of 1% in their own step despite float rounding.
+local percentCeilCurve
+local function CeilUnitPercent(state, field)
+  local trigger = state and state.trigger
+  if not trigger or trigger.type ~= "unit" or issecretvalue(state.unit) or type(state.unit) ~= "string" then return end
+  local health = field == "percenthealth" and trigger.event == "Health" and UnitHealthPercent
+  local power = field == "percentpower" and trigger.event == "Power" and UnitPowerPercent
+    and not issecretvalue(state.powertype) and type(state.powertype) == "number" and state.powertype ~= 99
+  if not (health or power) then return end
+  if not percentCeilCurve then
+    if not (C_CurveUtil and C_CurveUtil.CreateCurve and Enum.LuaCurveType and Enum.LuaCurveType.Step) then return end
+    percentCeilCurve = C_CurveUtil.CreateCurve()
+    percentCeilCurve:SetType(Enum.LuaCurveType.Step)
+    percentCeilCurve:AddPoint(0, 0)
+    for i = 1, 100 do percentCeilCurve:AddPoint((i - 1) / 100 + 1e-7, i) end
+    percentCeilCurve:AddPoint(1, 100)
+  end
+  if health then return UnitHealthPercent(state.unit, true, percentCeilCurve) end
+  return UnitPowerPercent(state.unit, state.powertype, false, percentCeilCurve)
+end
+
 local simpleFormatters = {
   AbbreviateNumbers = function(value)
     if type(value) == "string" and not issecretvalue(value) then value = tonumber(value) end
@@ -258,6 +281,7 @@ local simpleFormatters = {
   round = function(value)
     if issecretvalue(value) then
       if type(value) == "number" then
+        if C_StringUtil and C_StringUtil.RoundToNearestString then return C_StringUtil.RoundToNearestString(value) end
         return string.format("%d", value)
       elseif type(value) == "string" then
         return value
@@ -947,8 +971,20 @@ Private.format_types = {
       local padLength = get(symbol .. "_pad_max", 8)
       local formatterFunc
       if precision == 0 then
-        local type = get(symbol .. "_round_type", "floor")
-        formatterFunc = simpleFormatters[type]
+        local mode = get(symbol .. "_round_type", "floor")
+        formatterFunc = simpleFormatters[mode]
+        if mode == "ceil" then
+          local field = symbol:match("^%d+%.(.+)$") or symbol
+          if field == "percenthealth" or field == "percentpower" then
+            formatterFunc = function(value, state)
+              if issecretvalue(value) and type(value) == "number" then
+                local rounded = CeilUnitPercent(state, field)
+                if type(rounded) == "number" then return string.format("%d", rounded) end
+              end
+              return simpleFormatters.ceil(value)
+            end
+          end
+        end
       else
         local format = "%." .. precision .. "f"
         formatterFunc = function(value)
@@ -957,8 +993,8 @@ Private.format_types = {
         end
       end
       if pad then
-        return function(input)
-          return WeakAuras.PadString(formatterFunc(input), padMode, padLength)
+        return function(input, state)
+          return WeakAuras.PadString(formatterFunc(input, state), padMode, padLength)
         end
       end
       return formatterFunc

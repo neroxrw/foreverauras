@@ -486,7 +486,8 @@ function Private.ActivateAuraEnvironmentForRegion(region, onlyConfig)
   Private.ActivateAuraEnvironment(region.id, region.cloneId, region.state, region.states, onlyConfig)
 end
 
-function Private.ActivateAuraEnvironment(id, cloneId, state, states, onlyConfig)
+-- ForeverAuras (1.4.86-dev.3): currentRegion saves the lookup when the caller has the region.
+function Private.ActivateAuraEnvironment(id, cloneId, state, states, onlyConfig, currentRegion)
   local data = id and WeakAuras.GetData(id)
   if not data then
     -- Pop the last aura_env from the stack, and update current_aura_env appropriately.
@@ -494,7 +495,7 @@ function Private.ActivateAuraEnvironment(id, cloneId, state, states, onlyConfig)
   else
     -- Existing config is initialized to a high enough value
     if environment_initialized[id] == 2 or (onlyConfig and environment_initialized[id] == 1) then
-      local region = WeakAuras.GetRegion(id, cloneId)
+      local region = currentRegion or WeakAuras.GetRegion(id, cloneId)
       -- Point the current environment to the correct table
       current_uid = data.uid
       current_aura_env = aura_environments[id]

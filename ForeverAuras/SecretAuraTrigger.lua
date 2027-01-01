@@ -66,11 +66,19 @@ end
 -- them, and the unit-change handler asks this for every display on every
 -- target change. Cleared when the display's settings are saved (Trigger.Add).
 local drawable = setmetatable({}, {__mode = "k"})
+-- The aura data (Private.dataGeneration) a yes was given for. The settings of a display's
+-- group count too, and saving a group does not clear its children. So a load asks again,
+-- but only if something was saved since. A no is asked again at every load, and so is a
+-- reminder for each member: the client can still find the spell names later. The answer is
+-- about the trigger that draws, and with "first active" another one can draw the next time.
+local drawableAt, drawableFor = setmetatable({}, {__mode = "k"}), setmetatable({}, {__mode = "k"})
 local function Drawable(data)
   local result = drawable[data]
   if result == nil then
     result = Display.Enabled(data) and Display.Validate(data) == nil
     drawable[data] = result
+    drawableFor[data] = Display.GetSavedTrigger(data)
+    drawableAt[data] = result and not Display.ScreenMemberMissing(data, drawableFor[data]) and Private.dataGeneration or nil
   end
   return result
 end
@@ -209,34 +217,43 @@ function Trigger.CreateFakeStates(id, triggernum)
   SetState(data, triggernum, states[""], IsActive(data, triggernum))
 end
 
-function Trigger.LoadDisplays(toLoad)
-  for id in pairs(toLoad) do
-    local data = displays[id]
-    if data then
-      local trace = false
-      loaded[id] = true
-      WatchOptionalDisplay(data)
-      if Private.CDMGroupAuras and Private.CDMGroupAuras.UsesList(Display.GetSavedTrigger(data)) then Private.CDMGroupAuras.Load(id, Display.GetSavedTrigger(data)) end
-      drawable[data] = nil
-      local region = Private.regions[id] and Private.regions[id].region
-      if region then
-        region.faLoading = true
-        Display.Activate(region, data)
-      end
-      for index, entry in ipairs(data.triggers) do
-        if entry.trigger.type == "secretAura" then
-          if entry.trigger.secretSpellList and not spellListDisplays[id] and Display.UsesSpellList(entry.trigger) then
-            spellListDisplays[id] = SpellListIndexValue(data)
-            listChanges = listChanges + 1
-          end
-          Trigger.CreateFakeStates(id, index)
-        end
-      end
-      ApplyUnitGone(id, data)
-      Private.UpdatedTriggerState(id)
-      if region then Display.FinishLoading(region) end
+-- Whether a display that loads can be drawn. Asked again if an aura was saved since the last
+-- yes, or while the options edit settings in place. On Display, so that Trigger.LoadDisplays
+-- names nothing of this file that the review harnesses do not have when they run it on its own.
+-- ask: the display has a region, which needs the answer now.
+function Display.LoadValid(data, ask)
+  if drawableAt[data] ~= Private.dataGeneration or drawableFor[data] ~= Display.GetSavedTrigger(data) or WeakAuras.IsOptionsOpen() then drawable[data] = nil end
+  if ask then return Drawable(data) end
+end
 
+function Trigger.LoadDisplays(toLoad)
+  -- Each for itself: the others of a fight must be there all the same.
+  local function Load(id, data)
+    loaded[id] = true
+    WatchOptionalDisplay(data)
+    if Private.CDMGroupAuras and Private.CDMGroupAuras.UsesList(Display.GetSavedTrigger(data)) then Private.CDMGroupAuras.Load(id, Display.GetSavedTrigger(data)) end
+    -- Activate needs the same answer as the trigger's state below: asked once.
+    local region = Private.regions[id] and Private.regions[id].region
+    local valid = Display.LoadValid(data, region ~= nil)
+    if region then
+      region.faLoading, region.faLoadValid = true, valid
+      Display.Activate(region, data)
     end
+    for index, entry in ipairs(data.triggers) do
+      if entry.trigger.type == "secretAura" then
+        if entry.trigger.secretSpellList and not spellListDisplays[id] and Display.UsesSpellList(entry.trigger) then
+          spellListDisplays[id] = SpellListIndexValue(data)
+          listChanges = listChanges + 1
+        end
+        Trigger.CreateFakeStates(id, index)
+      end
+    end
+    ApplyUnitGone(id, data)
+    Private.UpdatedTriggerState(id)
+    if region then Display.FinishLoading(region) end
+  end
+  for id in pairs(toLoad) do
+    if displays[id] then xpcall(Load, geterrorhandler(), id, displays[id]) end
   end
 end
 
@@ -304,6 +321,11 @@ unitFrame:SetScript("OnEvent", function(_, event, unit)
   end
   Private.ResumeGroups(suspended)
 end)
+
+-- Before the fight, for a display that only loads in one (PrewarmRegions).
+function Trigger.WarmUp(id)
+  if displays[id] and not WeakAuras.IsOptionsOpen() then Drawable(displays[id]) end
+end
 
 function Trigger.UnloadDisplays(toUnload)
   for id in pairs(toUnload) do

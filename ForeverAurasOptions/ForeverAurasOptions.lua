@@ -666,30 +666,39 @@ if not WeakAuras.ToggleOptions then
       -- Fallback for an empty Forever journal. Keep the pack IDs in the editor
       -- and out of the journal cache so a later journal result takes priority.
       if not WeakAuras.IsRetailClient() then
-        Private.foreverEncounterHint = [[|cffffd200Hyjal Summit|r
-Bandalar: 3337
+        -- ForeverAuras (1.4.86): every raid boss of Forever, under the name the game sends with ENCOUNTER_START
+        -- (read from recorded pulls). Five were missing and some Hyjal names were not the game's.
+        Private.foreverEncounterHint = [[|cffffd200Onyxia's Lair|r
+Onyxia: 1084
+
+|cffffd200Hyjal Summit|r
+Bandalar, Summit Guardian: 3337
 Old Gloomlurker: 3338
 Time-Lost Battalion: 3339
-Sylvestris Dusksong: 3340
-Anara, Priestess of the Eclipse: 3341
-Elder Minderel (Restoring the Polar God): 3342
-Tracker Stillwind (Wild Hunt Tracker): 3343
+Sylvestris and Stormwraith: 3340
+Priestess of the Eclipse: 3341
+The Restoration of Ala'ro: 3342
+Tracker Stillwind: 3343
 Ancient of Decay: 3344
 Gharalis the Abyssal: 3345
 Kathris the Haunted: 3346
 Council of Thorns: 3347
-Nythus: 3348
+Nythus the Dreambound: 3348
 The Wild King: 3349
 
 |cffffd200Barrow Deeps|r
 Well of Sorrow: 3483
 Amethrax: 3484
+Torment of the Sayaad: 3485
 Elder Tangleclaw: 3486
-Khalith: 3489
+Del'lynar Songwood: 3487
+Umbrinoth: 3488
+Khalith the Dreadspinner: 3489
+Sonya Darkhallow: 3490
 Chillhowl: 3491
 
 ]] .. L["Supports multiple entries, separated by commas\n"]
-        Private.foreverZoneHint = "|cffffd200" .. L["Raids"] .. "|r\nHyjal Summit: i2981\nBarrow Deeps: i3052\n\n"
+        Private.foreverZoneHint = "|cffffd200" .. L["Raids"] .. "|r\nOnyxia's Lair: i249\nHyjal Summit: i2981\nBarrow Deeps: i3052\n\n"
       end
       for _, fn in ipairs(OptionsPrivate.registerRegions) do
         fn()
