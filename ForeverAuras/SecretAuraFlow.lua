@@ -113,11 +113,73 @@ end
 -- A row start owns one point. Clear while unrestricted; under restrictions
 -- replace the point in place so a cached or refused write keeps its anchor.
 local function PlaceRowPoint(frame, point, rel, relPoint, x, y)
-  if not RestrictedNow() then
+  local free = not RestrictedNow()
+  if free then
     frame:ClearAllPoints()
     frame.faPlace, frame.faPoint, frame.faStalePoints = nil, nil, nil
   end
-  return Repoint(frame, point, rel, relPoint, x, y)
+  local placed = Repoint(frame, point, rel, relPoint, x, y)
+  if free and placed and frame.faHung then Display.PlaceAgain(frame) end
+  return placed
+end
+-- ForeverAuras: what has hung on something inside a native button is cleared before it gets its next
+-- points. It looks as if a new point alone does not end that, and the client goes on refusing the frame
+-- while auras are secret (reproduced in the simulator only). A display that then loaded in a fight
+-- (dismounting into one) could not show its reminder until the end of it. This is a Missing reminder's
+-- clip, on its presence list and its member's start. side: see ReleaseRightPair.
+local function PlaceCellClip(m, cell, side)
+  m.clip:ClearAllPoints()
+  if side then side.unlinkStarted = true end
+  m.clip:SetPoint("TOPLEFT", m.presence, "BOTTOMRIGHT", -1-cell.step-cell.margin+cell.x, 1+cell.margin+cell.y)
+  m.clip:SetPoint("BOTTOMRIGHT", cell.start, "TOPRIGHT", cell.margin+cell.x, -cell.height-cell.margin+cell.y)
+end
+-- Places a list again from cleared points. Where it belongs is kept until that has worked (faOwedPlace):
+-- faPlace is gone as soon as the points are.
+local function PlaceListAgain(list, start)
+  local at = list.faPlace or list.faOwedPlace
+  if not at or at[2] ~= start or list.faStalePoints then list.faOwedPlace = nil; return true end
+  if Busy(list) then return false end
+  for _ = 1, 2 do
+    if pcall(list.ClearAllPoints, list) then
+      list.faPlace, list.faOwedPlace = nil, at
+      if Place(list, unpack(at)) then list.faOwedPlace = nil; return true end
+    end
+  end
+  return false
+end
+-- In a strip the starts hung on the buttons of the members before them (ReleaseRightPair). When
+-- the row has given such a start its new place, what is placed on it follows, lists first. What is
+-- refused is tried twice, once more in the next frame, and then with the next layout.
+function Display.PlaceAgain(start, last)
+  local native, owed = start.faHung, false
+  start.faHung = nil
+  for _, instance in ipairs(native.instances or {}) do
+    local missing = instance.single and instance.single.missing
+    for _, list in ipairs({instance.container, missing and missing.presence}) do
+      if not PlaceListAgain(list, start) then owed = true end
+    end
+    local cell = missing and missing.rightCell
+    if cell and cell.start == start and not missing.rightPair and missing.presence and missing.mainClip == missing.presence
+      and (Busy(missing.clip) or not (pcall(PlaceCellClip, missing, cell) or pcall(PlaceCellClip, missing, cell))) then owed = true end
+  end
+  if not owed then return end
+  start.faHung = native
+  if native.flow and native.flow.region then Display.NotePendingRelayout(native.flow.region) end
+  if last then return end
+  C_Timer.After(0, function()
+    if start.faHung == native and not RestrictedNow() and native.flow and native.flow.start == start
+      and native.flow.region.blizzardAuraDisplay == native then Display.PlaceAgain(start, true) end
+  end)
+end
+-- Every member can hang on the strip, those behind it by way of the others.
+local function NoteHung(flow)
+  local data = flow.region.blizzardAuraDisplay and flow.region.blizzardAuraDisplay.data
+  local group = data and Display.FlowGroup(data)
+  for _, id in ipairs(group and group.controlledChildren or {}) do
+    local region = Private.regions[id] and Private.regions[id].region
+    local native = region and region.blizzardAuraDisplay
+    if native and native.flow and native.flow.start then native.flow.start.faHung = native end
+  end
 end
 local function SetShown(frame, shown)
   if not frame or Busy(frame) or frame:IsShown() == shown then return end
@@ -339,10 +401,13 @@ Display.flowFrameModes = {SCREEN = L["Screen"], UNITFRAME = L["Unit Frames"], NA
 
 -- "UNITFRAME" or "NAMEPLATE" when the group places its displays on each
 -- unit's frame, else nil.
-function Display.FlowFrameMode(data)
-  local group = Display.FlowGroup(data)
+local function GroupFrameMode(group)
   local mode = group and group.blizzardFlowFrames
   if mode == "UNITFRAME" or mode == "NAMEPLATE" then return mode end
+end
+
+function Display.FlowFrameMode(data)
+  return GroupFrameMode(Display.FlowGroup(data))
 end
 
 Display.flowSortModes = {
@@ -438,7 +503,8 @@ end
 -- The anchor type that decides where a display's auras go: its Modern Aura
 -- Group's mode when it is in one (the group is authoritative), else its own.
 function Display.FrameAnchorType(data)
-  if Display.FlowGroup(data) then return Display.FlowFrameMode(data) or "SCREEN" end
+  local group = Display.FlowGroup(data)
+  if group then return GroupFrameMode(group) or "SCREEN" end
   return data.anchorFrameType
 end
 
@@ -622,6 +688,7 @@ function Display.AnchorToContent(container, point, region, relativePoint, x, y)
   -- write as its ordinary anchor, as before, and reports nothing.)
   if RestrictedNow() then
     local okF, errF = pcall(container.SetPoint, container, point, region, relativePoint, x or 0, y or 0)
+    if okF then container.faOwedPlace = nil end
     if refused and Display.BuildReport and native and native.data then
       Display.BuildReport(("%s: its container could not be placed on its content (%s)%s"):format(tostring(native.data.id), tostring(refused),
         okF and "; on the region instead" or ("; nor on the region: " .. tostring(errF))))
@@ -630,6 +697,7 @@ function Display.AnchorToContent(container, point, region, relativePoint, x, y)
   end
   container:ClearAllPoints()
   container:SetPoint(point, region, relativePoint, x or 0, y or 0)
+  container.faOwedPlace = nil
   return anchor == region
 end
 
@@ -832,7 +900,8 @@ end
 -- so such a group keeps its existing layout as a whole.
 local SINGLE_UNITS = {player = true, target = true, focus = true, pet = true, targettarget = true, focustarget = true}
 local function SingleUnitMember(child)
-  local trigger = child and Display.GetTrigger(child)
+  -- Only the unit matters. Removing display filters never changes the unit.
+  local trigger = child and Display.GetSavedTrigger(child)
   if not trigger then return true end -- an ordinary display, or no trigger: one place in the row
   return SINGLE_UNITS[trigger.unit] == true
 end
@@ -1026,25 +1095,56 @@ function Display.CarrierPin(data)
   return region
 end
 
+-- ForeverAuras: a member's size and number of icons follow from its settings and from which of its
+-- triggers draws. Every pass of the row asked for them for every member. They are kept until some
+-- aura is saved (Private.dataGeneration), another trigger draws or the display is built again, and
+-- not at all while the options edit the settings in place.
+local memberSizes = setmetatable({}, {__mode = "k"})
+local function MemberSize(child)
+  local known, okT, trigger = memberSizes[child], pcall(Display.GetSavedTrigger, child)
+  if not okT then trigger = nil end
+  if known and known.generation == Private.dataGeneration and known.trigger == trigger
+    and not WeakAuras.IsOptionsOpen() then return known end
+  local okD, w, h = pcall(Display.Dimensions, child)
+  local okM, max = pcall(Display.RawMaxAuras, child)
+  known = {generation = Private.dataGeneration, trigger = trigger, okD = okD, w = w, h = h, okM = okM, max = max}
+  memberSizes[child] = known
+  return known
+end
+
 -- The padding M of the translation helpers, from settings only: both helper
 -- sizes stay positive while M exceeds every distance a member start or a
 -- native corner can be from the pin, in either direction; the whole
 -- configured membership counts (a row's Limit only clips), with every
 -- member's own offset. Recomputed whenever a member's end is recorded.
-function Display.CarrierPadding(group)
-  local total = 0
+function Display.CarrierPadding(group, report)
+  local total, complete = 0, true
+  local g = group and GROWTH[GrowthKey(group)]
   for _, childID in ipairs(group and group.controlledChildren or {}) do
     local child = WeakAuras.GetData(childID)
     if child then
-      local okD, w, h = pcall(Display.Dimensions, child)
+      local known = MemberSize(child)
+      local okD, w, h, okM, max = known.okD, known.w, known.h, known.okM, known.max
+      local merged = Display.MergedMaxAuras(child)
+      if merged then okM, max = true, merged end
       local size = okD and math.max(tonumber(w) or 0, tonumber(h) or 0, 1) or 64
-      local okM, max = pcall(Display.MaxAuras, child)
       local count = math.max(1, okM and tonumber(max) or 1)
-      local okS, _, spacing = pcall(Display.FlowGrowth, child)
+      local okS, _, spacing
+      if okD and child.parent == group.id and group.blizzardFlow and group.regionType == "group" then
+        -- As FlowGrowth, whose group is this one.
+        local entry = Private.regions[childID]
+        okS, spacing = pcall(Display.FlowSpacing, group, entry and entry.region, (g.sign[1] ~= 0) and w or h)
+      else
+        okS, _, spacing = pcall(Display.FlowGrowth, child)
+      end
+      if not (okD and okM and okS and tonumber(w) and tonumber(h) and tonumber(max)) then complete = false end
       spacing = okS and math.abs(tonumber(spacing) or 0) or 0
       total = total + count * (size + spacing + 1) + math.abs(tonumber(child.xOffset) or 0) + math.abs(tonumber(child.yOffset) or 0)
+    else
+      complete = false
     end
   end
+  if report then return 2 * total + 64, complete end
   return 2 * total + 64
 end
 
@@ -2127,7 +2227,10 @@ local appearanceKeys = setmetatable({}, {__mode = "k"})
 
 -- Data can change in place without the options (imports, other addons): Apply forgets its key.
 function Display.ForgetAppearanceKey(data)
-  if data then appearanceKeys[data] = nil end
+  if data then
+    appearanceKeys[data] = nil
+    memberSizes[data] = nil
+  end
 end
 
 local function AppearanceKey(data)
@@ -3630,22 +3733,6 @@ function Display.FlowOrder(group)
   if not gated then return ids end
   for _, childID in ipairs(gated) do order[#order + 1] = childID end
   return order
-end
-
--- In a directional row, a second filtered member can still hang from the
--- first one's measurement. Centered growth alone does not warrant a badge.
-function Display.FlowAfterGateProblem(data)
-  local group = Display.FlowGroup(data)
-  if not group or Display.FlowGrid(group) or group.blizzardFlowFrames ~= nil then return end
-  if (GROWTH[group.blizzardFlowGrowth] or GROWTH.RIGHT).shadow or not Display.FlowGated(data) then return end
-  -- ForeverAuras (cell chain): a chained list hangs from no measurement.
-  if Display.FlowChain and Display.FlowChain(data) then return end
-  for _, childID in ipairs(group.controlledChildren or {}) do
-    if childID == data.id then return end
-    if Display.FlowGated(WeakAuras.GetData(childID)) then
-      return L["Another aura in this row also uses a time or stack filter. This aura may appear blank or in the wrong place during combat.\n\nMove it to a separate row or group."]
-    end
-  end
 end
 
 function Display.FlowNormalProblem(data)
@@ -5888,7 +5975,14 @@ end
 do
   -- FinishApply chains a live spell-list edit before binding its player.
   -- Use the existing group queue once after that first binding finishes.
+  -- ForeverAuras (1.4.87): Missing reminders do not share a list any more. Sharing moved the clip of the
+  -- second one with a text inside a native button, and the client keeps a frame that has hung there closed
+  -- in every later fight, even after its points were cleared. A reminder that loaded during a fight
+  -- (dismounting into one) then stayed hidden until the end of it: every second icon of the row. Seen in
+  -- the game on 1 January 2027.
+  Display.shareReminders = false
   function Display.QueueRightPair(data)
+    if not Display.shareReminders then return end
     local group = Display.FlowGroup(data)
     if not group or queued[group] or WeakAuras.IsOptionsOpen() then return end
     if not next(queued) then C_Timer.After(0, FlushQueued) end
@@ -5954,9 +6048,7 @@ do
     local flow, m = side.flow, side.m
     local cell = side.cell
     if Busy(m.clip) then return false end
-    m.clip:SetPoint("TOPLEFT", m.presence, "BOTTOMRIGHT", -1-cell.step-cell.margin+cell.x, 1+cell.margin+cell.y)
-    side.unlinkStarted = true
-    m.clip:SetPoint("BOTTOMRIGHT", cell.start, "TOPRIGHT", cell.margin+cell.x, -cell.height-cell.margin+cell.y)
+    PlaceCellClip(m, cell, side)
     if m ~= retiring and m.active and flow.region:IsShown() then
       if Busy(m.presence) or not Display.ResumeCenterPresence(m) then return false end
       if side.hidden then m.clip:Show() end
@@ -6022,6 +6114,7 @@ do
   function Display.ReleaseRightPair(p, retiring)
     if not p then return true end
     local wasLive = p.live
+    if p.chunk and wasLive and p[1] then NoteHung(p[1].flow) end
     p.live = nil
     local done = true
     for index = 1, p.chunk or 2 do
@@ -6384,7 +6477,7 @@ do
 
 
   function Display.ArrangeRightPairs(group,flows,anchor)
-    local ok = not WeakAuras.IsOptionsOpen() and not (WeakAuras.IsPaused and WeakAuras.IsPaused()) and not Display.FlowGroupOwned(group) and not Display.MergesAcross(group)
+    local ok = Display.shareReminders and not WeakAuras.IsOptionsOpen() and not (WeakAuras.IsPaused and WeakAuras.IsPaused()) and not Display.FlowGroupOwned(group) and not Display.MergesAcross(group)
     local stripPool=strip(group,flows,ok,anchor)
     for index,flow in ipairs(flows) do
       local p = flow.rightPair
@@ -6721,6 +6814,8 @@ do
       end
     end
     local row=p.group
+    -- ForeverAuras: the starts of the row hung on the buttons of this host (PlaceAgain).
+    if p.liveCells[1] and not RestrictedNow() then NoteHung(p.liveCells[1].flow) end
     for _,side in ipairs(p.liveCells) do if not side.parked then resume(side,skip,region) end end
     p.liveCells,p.group=nil,nil
     if row and RestrictedNow() then afterCombat[row]=true end
@@ -7026,6 +7121,8 @@ do
 end
 
 function Display.RechainFlow(group, exitFrames)
+  -- A nested layout may edit the same row. Its caller must measure again.
+  Display.layoutPass = (Display.layoutPass or 0) + 1
   if not group then return end
   if loadScan > 0 then queued[group] = true; return end
   local owner = Private.regions[group.id]
@@ -7325,8 +7422,14 @@ function Display.RechainFlow(group, exitFrames)
   -- Out of combat only, like the rest of this pass; a refused translation
   -- falls back and reports as in SetFlowEnd.
   -- Refresh boxes when a measurement owns the end too.
+  -- Only reuse a successful measurement inside this one layout pass. Each
+  -- cell still checks its own reach, pin and anchors. An edit or resize gets
+  -- a fresh row measurement even when it happens again in this frame.
+  local rowPadding, pass
   if owned and not combat and Display.FlowIndependentGroup(group) then
-    local padding = Display.CarrierPadding(group)
+    pass = Display.layoutPass
+    local padding, complete = Display.CarrierPadding(group, true)
+    if complete then rowPadding = padding end
     for _, flow in ipairs(flows) do
       if flow.carrierM ~= padding then
         local data = FlowData(flow)
@@ -7393,7 +7496,7 @@ function Display.RechainFlow(group, exitFrames)
     -- placements intact, and also repairs import-time translation padding.
     local native = region.blizzardAuraDisplay
     if native and native.data and Display.RefreshLocalChainOutputs then
-      local ok, refreshed, why, kind = pcall(Display.RefreshLocalChainOutputs, region, native.data)
+      local ok, refreshed, why, kind = pcall(Display.RefreshLocalChainOutputs, region, native.data, group, rowPadding, pass)
       if not ok then why, refreshed = refreshed, false end
       if refreshed == false then
         if combat then afterCombat[group] = true end
@@ -7529,7 +7632,7 @@ function Display.RechainFlow(group, exitFrames)
     committingChains = false
     if again then Display.RechainFlow(group) end
   end
-  if not combat and Display.RefreshSpareCells then Display.RefreshSpareCells(members) end
+  if not combat and Display.RefreshSpareCells then Display.RefreshSpareCells(members, group, rowPadding, pass) end
   -- ForeverAuras (dev.82 -> dev.83, Dan's dev.82 combat reload): the shadows
   -- of a Centered row are bound once THIS pass has put everything in place.
   -- FinishApply asks too, but its own pass is deferred to the load batch

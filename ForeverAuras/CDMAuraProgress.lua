@@ -962,6 +962,10 @@ function Display.Modify(region, data)
   region.cdmProcGlowKey = region.cdmProcGlow and GlowGateKey(data, {{subs = {region.cdmProcGlow}}}, nil, "proc") or nil
   if region.cdmAuraLooks and not region.cdmProcGlow then region.cdmInactiveDesaturate = region.cdmAuraLooks.index end
   Display.ForceDesaturation(region, false)
+  -- No trigger of the Cooldown Manager, and no part left from a time when there was one.
+  local idle = not region.cdmAuraTimer and not region.cdmAuraSaturate
+  for _, entry in ipairs(data.triggers or {}) do idle = idle and not (entry and entry.trigger and entry.trigger.type == "cdm") end
+  region.cdmIdle = idle or nil
 end
 
 -- The base icon stays desaturated while the native saturated copy is in use;
@@ -1178,6 +1182,11 @@ end
 
 function Display.Update(region)
   local source = SourceState(region)
+  -- Every icon and bar asks here with each update, and most have nothing of the Cooldown Manager (Modify).
+  if region.cdmIdle then
+    if not (source and source.cdmBuff) then return end
+    region.cdmIdle = nil
+  end
   -- A trigger standing for several auras: while the aura is secret the icon
   -- cannot follow it in Lua, so a native copy bound to the aura's own icon
   -- is shown over the fixed one (UpdateSaturation without a condition).
@@ -1405,6 +1414,7 @@ end
 function Display.UpdateText(parent, sub, config, kind, explicitTrigger)
   if not kind then Display.HideText(sub); return false end
   local state = SourceState(parent, explicitTrigger)
+  if parent.cdmIdle and not (state and state.cdmBuff) and not sub.cdmAuraTimer then return false end
   local unit, filter, ids
   if state and state.cdmBuff then unit, filter, ids = NativeSource(state) end
   -- The countdown of a target debuff the trigger cannot see (in combat) is

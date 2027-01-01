@@ -265,7 +265,11 @@ local function CheckMember(unit)
   local since = Person(unit).since
   if held > 0 then
     for list in pairs(units[unit] or {}) do
-      if list.faTurn and (list.faRead or -1) < since then list.faNewAt = GetTime(); Go(list) end
+      if list.faTurn and (list.faRead or -1) < since then
+        local now = GetTime()
+        list.faNewAt, list.faFresh = now, now
+        Go(list)
+      end
     end
   end
 end
@@ -285,7 +289,7 @@ local function Drain()
       -- Each for itself, as this is the way out after an error too. The client
       -- gets its list back whatever is wrong with the books.
       if lane[i] and Stands(lane, i) and not xpcall(Go, geterrorhandler(), lane[i]) then
-        lane[i].faTurn = nil
+        lane[i].faTurn, lane[i].faRepeat = nil, nil
         Resume(lane[i])
       end
       lane[i] = nil
@@ -444,7 +448,7 @@ end
 
 local rows = {{}, {}, {}}
 local function Sort(list, order)
-  local row, heads = Row(list), rows[order]
+  local row, heads = list.faRow or Row(list), rows[order]
   list.faNext = heads[row]
   heads[row] = list
 end
@@ -484,23 +488,32 @@ local function Hold(list, now, asked)
   -- Between the first sign of a fight and its start nothing may begin to wait that
   -- the fight could close. A sign that no fight follows, as some other restriction
   -- begins, counts for a second only.
-  if failed or coming and GetTime() - coming < 1 and not Hidden() and WillClose(list) then list.faSoon = nil; return end
+  if failed or coming and now - coming < 1 and not (C_Secrets and C_Secrets.ShouldAurasBeSecret()) and WillClose(list) then list.faSoon = nil; return end
   -- What the addon itself asked for, after a change of the group or a loading
   -- screen, may bring something new.
-  local calm, weight = list.faCalm == true and not list.faSoon and not asked, list.faWeight
-  list.faRepeat = not asked and running and list.faGone and serial <= list.faGone or nil
-  local wave = Wave(now, calm)
+  local soon, weight = list.faSoon, list.faWeight
+  local calm = list.faCalm == true and not soon and not asked
+  -- Go clears this when a turn ends. Only a second flags hold before
+  -- the first release has run needs this distinction.
+  if running and list.faGone and serial <= list.faGone and not asked then list.faRepeat = true end
+  local wave = newest[calm]
+  if not wave or wave.at ~= now then wave = Wave(now, calm) end
   list.faTurn, list.faWave = weight, wave
   -- What it was set up with before is read when its turn comes. So a change of
   -- the group after this is no reason to read it at once (Reread).
   list.faSetAt = nil
   wave.left = wave.left + weight
   held, totals.delayed = held + 1, totals.delayed + 1
-  Join(calm and CALM or ALL, list)
+  -- Each waiting list has one base slot. Priority changes keep this slot.
+  local lane = calm and CALM or ALL
+  local index = lane.tail + 1
+  lane.tail, lane[index] = index, list
+  list.faBase, list.faSlot = lane, index
   -- faSoon is the line itself, or true for the one its unit belongs in.
-  local soon = list.faSoon
-  if soon then Join(soon ~= true and soon or list.faOrder == 3 and MEMBERS or AHEAD, list) end
-  list.faSoon = nil
+  if soon then
+    Join(soon ~= true and soon or list.faOrder == 3 and MEMBERS or AHEAD, list)
+    list.faSoon = nil
+  end
   local marked = pcall(list.faRebuild, list)
   -- Gone already: something in that call asked for it right away.
   if marked and not list.faTurn then return end
@@ -565,24 +578,47 @@ end
 -- just before, the rest of those wait too, ahead of the others. A change made
 -- late in a long frame is still recent in the next one.
 local function Collect(unit)
-  local total, now, recently = 0, GetTime(), RECENT + (GetTickTime and GetTickTime() or 0)
-  local closed = Closed()
-  for _, heads in ipairs(rows) do wipe(heads) end
+  local all = unit == "player"
+  local lists = all and live or units[unit]
+  if not lists then return 0 end
+  local total, now = 0, GetTime()
   if spentAt ~= now then spent, spentAt = 0, now end
-  for list in pairs(unit == "player" and live or units[unit] or {}) do
-    if live[list] and not list.faTurn and (list.faSpells or 0) > 0 then
+  local secret = issecretvalue
+  local recently, since, settled, closed
+  for list in pairs(lists) do
+    if not list.faTurn and (all or live[list]) and (list.faSpells or 0) > 0 then
+      -- A member event often follows the player event in the same frame.
+      -- If every list already waits, there is nothing to collect or sort.
+      if not recently then
+        recently = RECENT + (GetTickTime and GetTickTime() or 0)
+        since, settled, closed = now - recently, now - recently - 0.001, Closed()
+        for _, heads in ipairs(rows) do wipe(heads) end
+      end
       local ok, visible = pcall(list.IsVisible, list)
       if closed and not ok then list.faCloses = true end
-      if ok and not Secret(visible) and visible then
-        local weight = list.faWeight
-        local recent = math.max(list.faChanged or 0, list.faShown or 0) >= now - recently
-        -- One that is read for a new person never waits: the label already
-        -- names that person. Nor does one that was hidden when that person
-        -- came (faUnread) and has not been read since.
-        local known = list.faOrder == 3 and people[list.faUnit]
-        local unread = list.faUnread or known and (list.faRead or -1) < known.since
-        if unread then list.faUnread, list.faRead = nil, moves end
-        if unread or list.faChanged == now or list.faNewAt and now - list.faNewAt <= recently or recent and spent + weight <= 3 * BUDGET
+      if ok and not (secret and secret(visible)) and visible then
+        local weight, immediate, recent = list.faWeight
+        -- A read in the current roster epoch cannot have an older occupant.
+        -- A list hidden during its last read still needs one immediate refresh.
+        if list.faUnread or list.faRead ~= moves then
+          local known = list.faOrder == 3 and people[list.faUnit]
+          if list.faUnread or known and (list.faRead or -1) < known.since then
+            list.faUnread, list.faRead, immediate = nil, moves, true
+          end
+        end
+        -- faFresh is the last of faNewAt, faShown and faChanged. Only skip the
+        -- policy after all three have expired. Use the original comparisons
+        -- near the threshold, where subtraction order matters.
+        if list.faFresh >= settled then
+          local changed = list.faChanged
+          if changed == now then
+            immediate = true
+          else
+            recent = (changed or 0) >= since or (list.faShown or 0) >= since
+            immediate = immediate or list.faNewAt and now - list.faNewAt <= recently or recent and spent + weight <= 3 * BUDGET
+          end
+        end
+        if immediate
           or running and list.faGone and serial <= list.faGone and
             (not list.faQuietAt or list.faQuietAt == now or not list.faCalm or recent
               or not list.faUnit or JustTouched(list.faUnit, now) or WillClose(list))
@@ -591,7 +627,9 @@ local function Collect(unit)
         else
           total = total + weight
           list.faSoon = recent or nil
-          Sort(list, list.faOrder or 2)
+          local row, heads = list.faRow or Row(list), rows[list.faOrder or 2]
+          list.faNext = heads[row]
+          heads[row] = list
         end
       end
     end
@@ -625,9 +663,11 @@ local function OnEvent(_, event, unit, state)
   end
   if Off() or Secret(unit) or type(unit) ~= "string" then return end
   if unit ~= "player" and not Member(unit) then return end
-  local total, now = Collect(unit), GetTime()
+  local total = Collect(unit)
+  if total == 0 then return end
+  local now = GetTime()
   -- A little work needs no turns. Many members can report in one frame.
-  if total == 0 or held == 0 and spent + total <= BUDGET / 3 then
+  if held == 0 and spent + total <= BUDGET / 3 then
     spent = spent + total
     -- None of the lists just collected waits. The next rows start empty.
     for _, heads in ipairs(rows) do wipe(heads) end
@@ -695,7 +735,8 @@ local after = {
     list.faOrder = list.faUnit == "player" and 1 or list.faUnit and Member(list.faUnit) and 3 or 2
     Weigh(list)
     Settle(list)
-    list.faNewAt = GetTime()
+    local now = GetTime()
+    list.faNewAt, list.faFresh = now, now
     if list.faOrder == 3 and not people[list.faUnit] then Person(list.faUnit) end
     if not list.faUnit then return end
     local lists = units[list.faUnit]
@@ -734,13 +775,15 @@ local function Wake(list)
 end
 
 local function Shown(list)
-  list.faShown = GetTime()
+  local now = GetTime()
+  list.faShown, list.faFresh = now, now
   Wake(list)
 end
 
 -- Something new to show does not wait.
 local function Changed(list)
-  list.faChanged, list.faRead = GetTime(), moves
+  local now = GetTime()
+  list.faChanged, list.faRead, list.faFresh = now, moves, now
   if list.faTurn then Go(list) elseif owed[list] then Resume(list) end
 end
 
@@ -774,7 +817,7 @@ local function Reread(list, original)
     if live[list] then spent = spent + list.faWeight end
     if unit and list.faOrder == 3 then
       local new = (list.faRead or -1) < Person(unit).since
-      if new then list.faNewAt = now end
+      if new then list.faNewAt, list.faFresh = now, now end
       -- A visible list reads in this frame. A hidden one only once it is shown.
       if new or list.faUnread then
         local ok, visible = pcall(list.IsVisible, list)
@@ -787,7 +830,7 @@ local function Reread(list, original)
   local stayed = (list.faRead or -1) >= Person(unit).since and not list.faUnread
   list.faUnread = nil
   local row, weight = Row(list), list.faWeight
-  if not stayed then atOnce[row], list.faNewAt = true, now
+  if not stayed then atOnce[row], list.faNewAt, list.faFresh = true, now, now
   else
     -- Set up or told of a new person a moment ago, and maybe not read since.
     local last = math.max(list.faSetAt or 0, list.faNewAt or 0, list.faShown or 0)
@@ -868,7 +911,8 @@ function Display.TrackTurns(list)
   Weigh(list)
   -- A hidden list hears of no aura. What it shows when it comes back is old
   -- until it is read, so that moment counts like a change by the addon.
-  list.faShown = GetTime()
+  local now = GetTime()
+  list.faShown, list.faFresh = now, now
   if not (list.HookScript and pcall(list.HookScript, list, "OnShow", Shown)) then list.faOther = true end
   list.faRebuild = list.UpdateAllAuras
   for _, name in ipairs(changes) do

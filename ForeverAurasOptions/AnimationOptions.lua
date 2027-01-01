@@ -1092,8 +1092,11 @@ function OptionsPrivate.GetAnimationOptions(data)
       if type(entry) == "table" and entry.type and entry.type ~= "none" then entry.type = "none"; cleared = true end
     end
     if cleared then WeakAuras.Add(data) end
-    -- A Missing look is not an aura button: nothing can play on it.
+    -- A Missing look is not an aura button: no aura is assigned to it, so Start has no moment to play.
+    -- ForeverAuras (#303): Main does play on it, for as long as it is there.
     local missingOnly = Display.ShowOn(modernTrigger) == "showOnMissing"
+    local gained = Display.GainedSeconds(modernTrigger) > 0
+    local function NotPlayed(kind) return kind == "start" and (missingOnly or gained) end
     local function Settings(kind)
       data.blizzardAuraDisplay = data.blizzardAuraDisplay or {}
       local key = kind == "start" and "auraStart" or "auraMain"
@@ -1101,20 +1104,19 @@ function OptionsPrivate.GetAnimationOptions(data)
       return data.blizzardAuraDisplay[key]
     end
     local function Apply() WeakAuras.Add(data); OptionsPrivate.QueueOptionsRefresh(data.id) end
-    local gained = Display.GainedSeconds(modernTrigger) > 0
     local function Section(kind, title, order, types, sorting, default)
       animation.args[kind .. "_header"] = {type = "header", name = title, order = order}
       animation.args[kind .. "_type"] = {type = "select", name = L["Type"], order = order + 1, width = WeakAuras.normalWidth,
         values = types, sorting = sorting,
-        disabled = function() return missingOnly or (gained and kind == "start") end,
+        disabled = function() return NotPlayed(kind) end,
         get = function()
-          if missingOnly or (gained and kind == "start") then return "none" end
+          if NotPlayed(kind) then return "none" end
           local value = Settings(kind).type
           return types[value] and value or "none"
         end,
         set = function(_, value) Settings(kind).type = value; Apply() end}
       animation.args[kind .. "_duration"] = {type = "input", name = L["Duration (s)"], order = order + 2, width = WeakAuras.halfWidth,
-        hidden = function() return missingOnly or (gained and kind == "start") or (Settings(kind).type or "none") == "none" end,
+        hidden = function() return NotPlayed(kind) or (Settings(kind).type or "none") == "none" end,
         validate = function(_, value)
           local seconds = tonumber((tostring(value):gsub(",", ".")))
           if not seconds or seconds <= 0 then return "Enter a number of seconds." end
@@ -1124,6 +1126,16 @@ function OptionsPrivate.GetAnimationOptions(data)
         set = function(_, value) Settings(kind).duration = tonumber((tostring(value):gsub(",", "."))); Apply() end}
     end
     Section("start", L["Start"], 1, Display.auraStartTypes, {"none", "fade", "zoom", "spin", "bounce"}, 0.3)
+    -- ForeverAuras: Zoom In only, the size it starts from in percent of the icon.
+    animation.args.start_scale = {type = "input", name = L["Start Size (%)"], order = 3.2, width = WeakAuras.halfWidth,
+      hidden = function() return missingOnly or gained or Settings("start").type ~= "zoom" end,
+      validate = function(_, value)
+        local size = tonumber((tostring(value):gsub("[%%%s]", ""):gsub(",", ".")))
+        if not size or size < 10 or size > 400 then return "Enter a number from 10 to 400." end
+        return true
+      end,
+      get = function() return tostring(math.floor((tonumber(Settings("start").scale) or 0.5) * 100 + 0.5)) end,
+      set = function(_, value) Settings("start").scale = tonumber((tostring(value):gsub("[%%%s]", ""):gsub(",", "."))) / 100; Apply() end}
     animation.args.start_gained = {type = "description", order = 3.5, width = "full", fontSize = "small",
       hidden = function() return not gained end,
       name = "Show On: Aura(s) Gained plays its own fade in and out."}

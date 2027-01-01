@@ -2534,8 +2534,10 @@ function Private.CurveCombatStatus(kind, trigger, data, triggernum)
   if #report.works > 0 then
     lines[#lines + 1] = "|cff33ff99Works in combat:|r " .. table.concat(report.works, "; ") .. "."
   end
-  lines[#lines + 1] = "|cff33ff99You can use Conditions on " .. (kind == "power" and "Power" or "Health")
-    .. " values to change Alpha and Color, in and out of combat.|r"
+  if not report.readable then
+    lines[#lines + 1] = "|cff33ff99You can use Conditions on " .. (kind == "power" and "Power" or "Health")
+      .. " values to change Alpha and Color, in and out of combat.|r"
+  end
   for _, line in ipairs(filters) do lines[#lines + 1] = line end
   if #report.notes > 0 then lines[#lines + 1] = "|cffff9933" .. table.concat(report.notes, " ") .. "|r" end
   if #report.fails > 0 then
@@ -8618,6 +8620,8 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
           local use_interruptSchool = %s
           local interruptSchool = tonumber(%q)
           local duration, expirationTime, spellName, icon, spellName, spellId, locType, lockoutSchool, name, _
+          -- Keep the native timer attached to the exact effect we select below.
+          local durationObject
           -- ForeverAuras (1.4.6-dev.14): a secret count cannot drive the loop; the first entry is still looked at.
           local locCount = C_LossOfControl.GetActiveLossOfControlDataCount()
           if issecretvalue(locCount) then locCount = 1 end
@@ -8626,7 +8630,7 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
             if data then
               -- ForeverAuras (1.3.6-dev.15, Dan's "Warrior - Crowd Controlled" error): in combat the client
               -- can hand back secret numbers here; arithmetic on them is an error. A secret start or
-              -- duration leaves the timer off (the display still shows the control), and a secret
+              -- duration needs the native timer when available. A secret
               -- lockout school cannot be tested against the chosen one.
               -- ForeverAuras (1.4.6-dev.14, "Will to Survive" report): the control type itself can be
               -- secret in combat, and comparing it was an error on every LOSS_OF_CONTROL_UPDATE. A secret
@@ -8646,6 +8650,11 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
                 if not issecretvalue(data.startTime) and not issecretvalue(data.duration) and data.startTime and data.duration then
                   duration = data.duration
                   expirationTime = data.startTime + data.duration
+                elseif C_LossOfControl.GetActiveLossOfControlDuration
+                  and (issecretvalue(data.startTime) or issecretvalue(data.duration)) then
+                  -- The client can draw a restricted timer. Never derive control type or
+                  -- remaining seconds from it in Lua.
+                  durationObject = C_LossOfControl.GetActiveLossOfControlDuration("player", i)
                 end
                 locType = data.locType
                 lockoutSchool = data.lockoutSchool
@@ -8748,10 +8757,12 @@ local rangeState = inRange and "inRange" or (checksRange and "outOfRange") or "n
         store = true,
         test = "true",
       },
+      -- Clear the previous native object when timing becomes public again.
+      { name = "durationObject", hidden = true, init = "durationObject", store = true, test = "true" },
       {
         name = "progressType",
         hidden = true,
-        init = "'timed'",
+        init = "durationObject and 'durationObject' or 'timed'",
         store = true,
         test = "true",
       },

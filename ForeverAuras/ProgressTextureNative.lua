@@ -68,6 +68,11 @@ function Native.Style(native, settings, inverse)
     -- Until dev.25 it was added. No part circle ever drew before dev.25, and a start at the top
     -- (0, the default) is the same either way, so the old sign was never seen in game. This one
     -- is from the documentation, not from a measurement: ring tests A, D and E show it.
+    -- Bind the radial fill before applying the compensating coordinates.
+    -- A texture reset at binding must not undo the artwork transform.
+    bar:SetRenderMode(Enum.StatusBarRenderMode.Radial)
+    bar:SetStatusBarTexture(texture)
+    bar:SetReverseFill(false)
     anchor = 180 - ((settings.orientation == "ANTICLOCKWISE" and settings.endAngle or settings.startAngle) or 0)
   end
   texture:SetRotation(math.rad((settings.auraRotation or 0) + anchor))
@@ -78,9 +83,6 @@ function Native.Style(native, settings, inverse)
   texture:SetVertexColor(settings.color_anim_r or settings.color_r or 1, settings.color_anim_g or settings.color_g or 1,
     settings.color_anim_b or settings.color_b or 1, settings.color_anim_a or settings.color_a or 1)
   if circular then
-    bar:SetRenderMode(Enum.StatusBarRenderMode.Radial)
-    bar:SetStatusBarTexture(texture)
-    bar:SetReverseFill(false)
     bar:SetStatusBarColor(settings.color_anim_r or settings.color_r or 1, settings.color_anim_g or settings.color_g or 1,
       settings.color_anim_b or settings.color_b or 1, settings.color_anim_a or settings.color_a or 1)
     native.linearTexture:Hide()

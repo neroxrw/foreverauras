@@ -2129,7 +2129,8 @@ local function UpdateStates(matchDataChanged, time)
       updated = UpdateTriggerState(time, id, triggernum) or updated
     end
     if updated then
-      Private.UpdatedTriggerState(id)
+      -- Each for itself: one that cannot be drawn came again in every frame and kept the ones behind it waiting.
+      xpcall(Private.UpdatedTriggerState, geterrorhandler(), id)
     end
     Private.StopProfileAura(id)
   end

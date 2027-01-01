@@ -1,5 +1,39 @@
 # Changelog
 ## VERSIONS
+## 1.4.87
+Aura (Modern):
+- Fix reminders missing when dismounting into combat
+
+## 1.4.86
+Performance:
+- Reduce work when entering and leaving combat
+- Speed up aura load checks
+
+Aura (Modern):
+- Reduce repeated checks on shared lists
+- Enable Main animations for Aura(s) Missing
+- Add Start Size to Zoom In
+- Fix Blizzard bar textures
+- Reapply circular texture orientation
+- Improve reminder visibility when dismounting into combat
+
+Fixes:
+- Fix one broken aura preventing others from loading
+- Restore Ready alerts for spell cooldowns that finish on pull
+- Avoid duplicate Ready alerts when a tracked spell changes around combat
+- Fix Ceil and Round for Health and Power percentages in combat where supported
+
+Triggers:
+- Weapon Enchant: Update poison charges as they are used (thanks pmorain)
+- Crowd Controlled: Show the countdown in combat when a timer is available
+- Combo Points: Remove the false combat warning (thanks eugals)
+
+Other:
+- Support anchoring to the built-in Personal Resource Display
+- Update raid boss IDs and names
+- Remove the outdated warning about time and stack filters in one row
+- Update koKR (thanks Elnarfim)
+
 ## 1.4.85
 Performance:
 - Spread the work at the end of a fight across frames instead of doing it all at once

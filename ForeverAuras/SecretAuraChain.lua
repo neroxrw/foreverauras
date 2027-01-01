@@ -588,9 +588,10 @@ end
 -- Measurement stays at the fixed pin. Only these outputs depend on the row.
 -- Build every output before binding records; callbacks never translate a
 -- secret-dependent edge. A failed rewrite keeps the existing anchors intact.
-local function OutputPadding(data, calib)
+local function OutputPadding(data, calib, row, rowPadding, pass)
   local group = Display.FlowGroup(data)
-  local configured = Display.CarrierPadding and group and Display.CarrierPadding(group) or 64
+  local configured = group == row and pass == Display.layoutPass and rowPadding
+    or Display.CarrierPadding and group and Display.CarrierPadding(group) or 64
   local localReach = CHAIN_RECORDS * ((calib.stepPx or 0) + math.abs(calib.rPx or 0)) / calib.px
     + (calib.Fpx or 0) / calib.px + (calib.crossUnits or 0)
     + math.abs(tonumber(data.xOffset) or 0) + math.abs(tonumber(data.yOffset) or 0) + 64
@@ -642,13 +643,22 @@ local function PlaceOutput(item, start, startPoint, input, inputPoint, pin, padd
   item.placed = {start, startPoint, input, inputPoint, pin, padding}
   return true
 end
-local function RefreshMainOutputs(region, data, native)
-  if not Display.FlowChain(data) then return true end
+local function RefreshMainOutputs(region, data, native, row, rowPadding, pass)
   local calib, spine, flow = native.chainCalib, native.chainSpine, native.flow
   if not (calib and calib.localCells and spine and spine.key and flow and flow.chainLocalEnd) then return true end
   local pin, content = Display.CarrierPin(data), Display.ContentAnchor(region)
+  -- ForeverAuras: a pass of the row that finds everything as the last complete one left it (below)
+  -- has nothing to place. The twenty-one places need not be looked at one by one for that: what they
+  -- are placed on is the same, and the smallest padding among them is still enough (OutputCurrent).
+  local settled = spine.settled
+  if settled and settled.calib == calib and settled.key == spine.key and settled.pin == pin and settled.content == content
+    and settled.localEnd == flow.chainLocalEnd and settled.out == flow.chainEnd and flow.chainEndWired
+    and settled.generation == Private.dataGeneration and not native.chainQuiet and not WeakAuras.IsOptionsOpen()
+    and settled.padding + 64 >= OutputPadding(data, calib, row, rowPadding, pass) then return true end
+  spine.settled = nil
+  if not Display.FlowChain(data) then return true end
   if not pin then return false, "no group pin" end
-  local padding, s = OutputPadding(data, calib), calib.side
+  local padding, s = OutputPadding(data, calib, row, rowPadding, pass), calib.side
   local hw = calib.along and 1 / calib.px or calib.crossUnits
   local hh = calib.along and calib.crossUnits or 1 / calib.px
   local rewriting = spine.endOutput and spine.endOutput.placed
@@ -678,6 +688,7 @@ local function RefreshMainOutputs(region, data, native)
       native.chainCommitResult = nil
     end
   end
+  local least = padding
   for k = 1, CHAIN_RECORDS do
     local p = spine[k]
     if not p then return false, "local cell missing" end
@@ -692,17 +703,20 @@ local function RefreshMainOutputs(region, data, native)
     ok, why = PlaceOutput(far, content, s.corner, p.spans[1], s.far, pin, padding)
     if not ok then return false, "cell clipping: " .. why end
     p.visualHolder, p.clipFarOutput = holder.out, far.out
+    least = math.min(least, holder.placed[6], far.placed[6])
   end
   local endpoint = Output(spine, "endOutput", region, pin, s.corner)
   local ok, why = PlaceOutput(endpoint, content, s.corner, flow.chainLocalEnd, s.corner, pin, padding)
   if not ok then return false, "member end: " .. why end
   flow.chainEnd, flow.chainEndWired, flow.chainCorner = endpoint.out, true, s.corner
+  spine.settled = {calib = calib, key = spine.key, pin = pin, content = content, localEnd = flow.chainLocalEnd, out = endpoint.out,
+    generation = Private.dataGeneration, padding = math.min(least, endpoint.placed[6])}
   return true
 end
-function Display.RefreshLocalChainOutputs(region, data)
+function Display.RefreshLocalChainOutputs(region, data, row, rowPadding, pass)
   local native = region and region.blizzardAuraDisplay
   if not native then return true end
-  local ok, result, why = pcall(RefreshMainOutputs, region, data, native)
+  local ok, result, why = pcall(RefreshMainOutputs, region, data, native, row, rowPadding, pass)
   if not ok then return false, tostring(result), "main" end
   if not result then return false, why, "main" end
   local flow = native.flow
@@ -711,7 +725,7 @@ function Display.RefreshLocalChainOutputs(region, data)
     if mc and mc.localOutput and mc.out and mc.chainCalib and mc.chainSpine and mc.chainSpine.key
       and mc.flow and mc.flow.chainEndWired then
       local output = mc.localOutput
-      local padding = OutputPadding(data, mc.chainCalib)
+      local padding = OutputPadding(data, mc.chainCalib, row, rowPadding, pass)
       local anchor = key == "shadowChain" and flow.shadowStart or Display.ContentAnchor(region)
       local placed, op, err = true, nil, nil
       if mc.outputPadding ~= padding or mc.outOn ~= anchor then
@@ -728,14 +742,14 @@ end
 -- where the row was when they were placed, and a fight allows no other place:
 -- a display that loads in one was drawn there, on top of its neighbours. So
 -- they follow the row while that is allowed. Its list is off meanwhile.
-function Display.RefreshSpareCells(members)
+function Display.RefreshSpareCells(members, row, rowPadding, pass)
   if C_Secrets and C_Secrets.ShouldAurasBeSecret() then return end
   for _, region in ipairs(members) do
     local native = region.blizzardAuraDisplay
     local instance = native and native.data and native.instances and native.instances[1]
     if instance and instance.chained and not region:IsShown() and not native.applying and not native.chainFailure
       and Private.loaded[native.data.id] == false then
-      local ok, placed = pcall(RefreshMainOutputs, region, native.data, native)
+      local ok, placed = pcall(RefreshMainOutputs, region, native.data, native, row, rowPadding, pass)
       if ok and placed and native.chainQuiet and Display.RevealChain(instance) == 0 then native.chainQuiet = nil end
     end
   end

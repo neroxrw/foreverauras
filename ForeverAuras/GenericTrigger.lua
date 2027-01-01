@@ -84,7 +84,7 @@ Private.memoryRootAccessors["trigger functions (GenericTrigger)"] = function() r
 Private.memoryRootAccessors["loaded trigger events"] = function() return loaded_events end
 local watched_trigger_events = Private.watched_trigger_events
 local delayTimerEvents = {}
-local loaded_auras = {}; -- id to bool map
+local loaded_auras = {}; -- id to the triggers its listeners were made from
 -- Which event and unit event lists each loaded aura was put into, so
 -- UnloadDisplays can leave exactly those (see GenericTrigger.UnloadDisplays).
 -- Keep these reverse indices separate so that each display allocates
@@ -357,7 +357,88 @@ function ConstructTest(trigger, arg, preambleGroups)
   return test, preamble
 end
 
-function ConstructFunction(prototype, trigger)
+-- ForeverAuras: facts a trigger keeps for whoever asks (is the target in combat, is it away, its
+-- level). The addon reads none of them under a fixed name. They count on the screen only when the
+-- display's own settings name one, in a text, a condition or a progress source. Any other change is
+-- stored, but no longer updates the display: at the start and at the end of every fight each icon
+-- that asks "attackable target" was drawn again, because the target's combat state had changed.
+-- A name may only be added here when no file reads it (state.<name>) from the state of a trigger
+-- built below. Triggers that write their states themselves (triggerFunction) are not concerned.
+local quietNames = {}
+-- What a text or a condition calls them otherwise. %unit is drawn as the name of whoever is behind the unit
+-- at that moment, in the colour of the class, so it has to be drawn again when somebody else is.
+local quietAliases = {name = {"n", "unit", "namerealm"}, realm = {"unit", "namerealm"}, class = {"unit"}}
+for name in ([[afk attackable character class classification creatureFamily creatureFamilyIndex creatureType
+  creatureTypeIndex dead dnd hostility inCombat level name nameplateType npcId realm resurrectPending role specId
+  summonPending charges spellCount readyTime chargeGainTime chargeLostTime]]):gmatch("%a+") do quietNames[name] = true end
+local function NameSet(names)
+  local set = {}
+  for name in names:gmatch("%a+") do set[name] = true end
+  return set
+end
+local builtInElements = NameSet([[subbackground subforeground subborder subglow subtext subtexture subtick submodel
+  substopmotion sublineartexture subcirculartexture subcdmdispel subcdmdispelborder]])
+local notDisplayed = NameSet("triggers load id uid parent desc url config authorOptions information")
+local stockSorts = NameSet("none hybrid ascending descending")
+local stockGrows = NameSet("LEFT RIGHT UP DOWN HORIZONTAL VERTICAL CIRCLE COUNTERCIRCLE GRID")
+local frameAnchors = NameSet("SELECTFRAME UNITFRAME NAMEPLATE CUSTOM")
+
+-- Notes every word in the display's settings. False as soon as there is code of the display's own,
+-- which can read any variable.
+local function CollectWords(settings, words, top)
+  for key, value in pairs(settings) do
+    if not (top and notDisplayed[key]) then
+      if type(value) == "table" then
+        if not CollectWords(value, words) then return false end
+      elseif type(value) == "string" and value ~= "" then
+        if key ~= "type" and (value == "custom" or value == "CUSTOM")
+          or type(key) == "string" and key ~= "customTextUpdate" and key:find("custom", 1, true) then return false end
+        for word in value:gmatch("%w+") do words[word] = true end
+      end
+    end
+  end
+  return true
+end
+
+local function SettingsWords(data)
+  if data.triggers.disjunctive == "custom" then return false end
+  for _, entry in ipairs(data.triggers) do
+    if not entry.trigger or entry.trigger.type == "custom" then return false end
+  end
+  -- Elements of other addons can read what they like.
+  for _, element in ipairs(data.subRegions or {}) do
+    if not builtInElements[element.type] then return false end
+  end
+  local words = {}
+  return CollectWords(data, words, true) and not words.customcheck and not words.customcode and words
+end
+
+-- The names nobody can see in this display. Its settings are read once, and only if one is asked for.
+local function QuietNames(data)
+  local words
+  return function(name)
+    if not quietNames[name] then return false end
+    if words == nil then words = SettingsWords(data) end
+    if not words or words[name] then return false end
+    for _, word in ipairs(quietAliases[name] or {}) do if words[word] then return false end end
+    return true
+  end
+end
+
+-- What hangs on the group: code that sorts, places or anchors the members can read them too, and a
+-- display on its own that is anchored to a frame looks for that frame again with every update.
+local function GroupAllowsQuiet(data)
+  local group = data.parent and WeakAuras.GetData(data.parent)
+  if data.parent and not group then return false end
+  if group and group.regionType == "dynamicgroup" then
+    return stockSorts[group.sort or "none"] and stockGrows[group.grow or "DOWN"]
+      and not (group.useAnchorPerUnit and group.anchorPerUnit == "CUSTOM") or false
+  end
+  return not frameAnchors[data.anchorFrameType]
+end
+
+-- isQuiet: see QuietNames. The second result says whether a name of this trigger could be quiet.
+function ConstructFunction(prototype, trigger, isQuiet)
   if (prototype.triggerFunction) then
     return prototype.triggerFunction(trigger);
   end
@@ -477,16 +558,46 @@ function ConstructFunction(prototype, trigger)
   if #store > 1 then
     table.insert(ret, "  local hasanysecretvalues = hasanysecretvalues\n")
   end
+  local candidate = false
   for _, v in ipairs(store) do
-    table.insert(ret, "    if hasanysecretvalues(" .. v .. ", state." .. v .. ") or (state." .. v .. " ~= " .. v .. ") then\n")
-    table.insert(ret, "      state." .. v .. " = " .. v .. "\n")
-    table.insert(ret, "      state.changed = true\n")
-    table.insert(ret, "    end\n")
+    candidate = candidate or quietNames[v] ~= nil
+    if isQuiet and isQuiet(v) then
+      -- Kept up to date for whoever reads it, without an update of the display.
+      table.insert(ret, "    state." .. v .. " = " .. v .. "\n")
+    else
+      table.insert(ret, "    if hasanysecretvalues(" .. v .. ", state." .. v .. ") or (state." .. v .. " ~= " .. v .. ") then\n")
+      table.insert(ret, "      state." .. v .. " = " .. v .. "\n")
+      table.insert(ret, "      state.changed = true\n")
+      table.insert(ret, "    end\n")
+    end
   end
   table.insert(ret, "return true else return false end end")
 
-  return table.concat(ret);
+  return table.concat(ret), candidate;
 end
+
+-- Builds the function of a trigger again after its display's settings or its group changed.
+local function RebuildQuiet(event, id, isQuiet)
+  event.quiet = isQuiet ~= nil
+  event.triggerFunc = Private.LoadFunction((ConstructFunction(event.prototype, event.trigger, isQuiet)), id)
+end
+
+-- The group can be edited, and can take a display in, without the display being added again. Asked
+-- when a display loads and when its group is added.
+local function FitToGroup(id, triggers)
+  local data = triggers and WeakAuras.GetData(id)
+  if not data then return end
+  local allowed = GroupAllowsQuiet(data)
+  for _, event in pairs(triggers) do
+    if event.quiet ~= nil and event.quiet ~= allowed then RebuildQuiet(event, id, allowed and QuietNames(data) or nil) end
+  end
+end
+Private.callbacks:RegisterCallback("Add", function(_, _, _, data)
+  for _, child in ipairs(data.controlledChildren or {}) do
+    FitToGroup(child, events[child])
+    if loaded_auras[child] ~= events[child] then FitToGroup(child, loaded_auras[child]) end
+  end
+end)
 
 function Private.EndEvent(state)
   if state then
@@ -1062,7 +1173,8 @@ function Private.ScanUnitEventsInternal(event_list, event, unit, ...)
       end
     end
     if (updateTriggerState) then
-      Private.UpdatedTriggerState(id);
+      -- Each for itself: the listeners behind one that cannot be drawn must hear the event too.
+      xpcall(Private.UpdatedTriggerState, geterrorhandler(), id);
     end
     Private.StopProfileAura(id);
     Private.ActivateAuraEnvironment(nil);
@@ -1141,7 +1253,7 @@ function Private.ScanEventsInternal(event_list, event, arg1, arg2, ... )
     end
     if (updateTriggerState) then
       Private.StartProfileSystem("display updates")
-      Private.UpdatedTriggerState(id);
+      xpcall(Private.UpdatedTriggerState, geterrorhandler(), id);
       Private.StopProfileSystem("display updates")
     end
     Private.StopProfileAura(id);
@@ -1530,14 +1642,15 @@ function GenericTrigger.UnloadAll()
 end
 
 function GenericTrigger.UnloadDisplays(toUnload)
+  local remember = Private.pacedLoads and Private.pacedLoads.Remember
   for id in pairs(toUnload) do
-    local trace = false
     loaded_auras[id] = nil
     -- Only the lists this aura was loaded into are touched (recorded by
     -- LoadEvent); walking every event and unit event list for each of the
     -- dozens of auras a combat change unloads was most of the unload cost.
     local plain = loadedEventsByAura[id]
-    if Private.pacedLoads and Private.pacedLoads.Remember then Private.pacedLoads.Remember(id, plain, loadedUnitsByAura[id]) end
+    local units = loadedUnitsByAura[id]
+    if remember and (plain or units) then remember(id, plain, units) end
     if plain then
       for eventname in pairs(plain) do
         local events = loaded_events[eventname]
@@ -1548,7 +1661,6 @@ function GenericTrigger.UnloadDisplays(toUnload)
       end
       loadedEventsByAura[id] = nil
     end
-    local units = loadedUnitsByAura[id]
     if units then
       for unit, unitEvents in pairs(units) do
         local events = loaded_unit_events[unit]
@@ -1566,7 +1678,8 @@ function GenericTrigger.UnloadDisplays(toUnload)
       loadedUnitsByAura[id] = nil
     end
 
-    Private.CancelDelayedTrigger(id);
+    -- ForeverAuras (1.4.86-dev.3): most displays have no delayed trigger to cancel.
+    if delayTimerEvents[id] then Private.CancelDelayedTrigger(id) end
     Private.UnregisterEveryFrameUpdate(id);
 
   end
@@ -1819,15 +1932,13 @@ local function trueFunction()
   return true;
 end
 
-function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
-  -- All CDM triggers in one synchronous dispatch share catalog/frame discovery.
-  -- Restore the outer snapshot for nested scans; later events always get fresh frames.
-  local previousCDMBatch = BeginCDMBatch()
+local function LoadListeners(toLoad, loadEvent, ...)
   for id in pairs(toLoad) do
     local trace = false
     local register_for_frame_updates = false;
     if(events[id]) then
-      loaded_auras[id] = true;
+      FitToGroup(id, events[id])
+      loaded_auras[id] = events[id];
       local single, onlyUnit
       if not loadedEventsByAura[id] and not loadedUnitsByAura[id] then
         local first = next(events[id])
@@ -1903,9 +2014,8 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
   end
 
   for id in pairs(toLoad) do
-    local trace = false
-    GenericTrigger.ScanWithFakeEvent(id);
-
+    -- Each for itself: one that cannot be drawn must not keep the ones behind it away for a whole fight.
+    if not xpcall(GenericTrigger.ScanWithFakeEvent, geterrorhandler(), id) then Private.ActivateAuraEnvironment(nil) end
   end
 
   -- Replay events that lead to loading, if we weren't already registered for them
@@ -1966,9 +2076,18 @@ function GenericTrigger.LoadDisplays(toLoad, loadEvent, ...)
     end
   end
 
+end
+
+function GenericTrigger.LoadDisplays(...)
+  -- All CDM triggers in one synchronous dispatch share catalog/frame discovery.
+  -- Restore the outer snapshot for nested scans; later events always get fresh frames.
+  local previousCDMBatch = BeginCDMBatch()
+  -- Closed again whatever goes wrong: the next load would take these events for new ones.
+  local ok, err = xpcall(LoadListeners, Private.CaptureError, ...)
   wipe(eventsToRegister);
   wipe(unitEventsToRegister);
   EndCDMBatch(previousCDMBatch)
+  if not ok then error(err, 0) end
 end
 
 function GenericTrigger.FinishLoadUnload()
@@ -2056,6 +2175,12 @@ end
 function GenericTrigger.Add(data, region)
   Private.ValidateSpellCooldownSupport(data)
   local id = data.id;
+  local groupAllowsQuiet = GroupAllowsQuiet(data)
+  local isQuiet = groupAllowsQuiet and QuietNames(data) or nil
+  -- Added again while it is loaded, a display keeps the listeners it has until it loads again.
+  for _, event in pairs(loaded_auras[id] or {}) do
+    if event.quiet then RebuildQuiet(event, id, isQuiet) end
+  end
   events[id] = nil;
   watched_trigger_events[id] = nil
 
@@ -2084,6 +2209,7 @@ function GenericTrigger.Add(data, region)
         local duration
         local counter
         local fixUpShowNil
+        local quiet -- true or false: built with or without quiet names, nil: has none
         if(Private.category_event_prototype[triggerType]) then
           if not(trigger.event) then
             error("Improper arguments to WeakAuras.Add - trigger type is \"event\" but event is not defined");
@@ -2107,7 +2233,8 @@ function GenericTrigger.Add(data, region)
             end
 
             prototype = event_prototypes[trigger.event]
-            triggerFuncStr = ConstructFunction(prototype, trigger);
+            triggerFuncStr, quiet = ConstructFunction(prototype, trigger, isQuiet);
+            if quiet then quiet = groupAllowsQuiet else quiet = nil end
             statesParameter = prototype.statesParameter;
             triggerFunc = Private.LoadFunction(triggerFuncStr, id);
 
@@ -2301,6 +2428,7 @@ function GenericTrigger.Add(data, region)
         events[id][triggernum] = {
           trigger = trigger,
           triggerFunc = triggerFunc,
+          quiet = quiet,
           untriggerFunc = untriggerFunc,
           statesParameter = statesParameter,
           event = trigger.event,
@@ -2933,7 +3061,10 @@ do
                   chargesDifference = newCharge - oldCharge
                 end
 
-                local nowReady = not self.spellCdsOnlyCooldown.readyTime[oldEffectiveSpellId]
+                -- Restricted tracking can have seen this spell ready even though its
+                -- pre-combat numeric history still has no ready time.
+                local nowReady = oldSpellDetail.ready ~= true
+                and not self.spellCdsOnlyCooldown.readyTime[oldEffectiveSpellId]
                 and self.spellCdsOnlyCooldown.readyTime[newEffectiveSpellId]
 
                 self:RemoveEffectiveSpellId(oldEffectiveSpellId, userSpellId)
@@ -3052,7 +3183,14 @@ do
         end
         -- Numeric histories can only change on the public path. Clear them
         -- once on entering restricted tracking, before notifying any listener.
+        -- ForeverAuras (1.4.86): a cooldown that ran out in the very frame of the pull. The timer
+        -- that would have announced it finds the spell restricted, and its history is emptied
+        -- just below, so the ready event was lost. What the history says is announced first.
+        local endedAtPull = false
         if not detail.numericCooldownsCleared then
+          local ends = self.spellCdsOnlyCooldown.expirationTime[effectiveSpellId]
+          endedAtPull = not detail.noPublicHistory and ends and ends ~= 0 and ends <= now and ready == true and detail.ready == nil
+            and not cooldown.paused and not detail.wandOnlyCooldown and not detail.cooldownDataMissing
           for _, handler in ipairs(self.cdHandlers) do
             if handler.expirationTime[effectiveSpellId] then
               handler.expirationTime[effectiveSpellId] = 0
@@ -3075,6 +3213,8 @@ do
         local gcdOnly = detail.notReadyGCD and detail.notReadySince and now - detail.notReadySince < 2.5
         if detail.ready == false and ready == true and detail.notReadySince and not wandOnly and not gcdOnly
         and now - detail.notReadySince > SECRET_MIN_COOLDOWN and not WeakAuras.IsPaused() then
+          self:SendEventsForSpell(effectiveSpellId, "SPELL_COOLDOWN_READY", effectiveSpellId)
+        elseif endedAtPull and not WeakAuras.IsPaused() then
           self:SendEventsForSpell(effectiveSpellId, "SPELL_COOLDOWN_READY", effectiveSpellId)
         end
         if ready == false then
@@ -5582,6 +5722,8 @@ do
               }
             else
               -- Unchanged: keep the name, but its line is taken for the other kind.
+              -- ForeverAuras (#306, pmorain): a used charge changes nothing else, so it is taken over here.
+              old.charges = entry.charges
               lines = lines or TenchLines(slot)
               if recoverNames == true and old.name == "None" then
                 unresolved = true
@@ -5968,13 +6110,13 @@ end
 
 ---@type fun(data: auraData): number?
 function GenericTrigger.GetDelay(data)
-  if data.event then
-    local prototype = GenericTrigger.GetPrototype(data.trigger)
-    if prototype and prototype.delayEvents then
-      local trigger = data.trigger
-      if trigger.use_delay and type(trigger.delay) == "number" and trigger.delay > 0 then
-        return trigger.delay
-      end
+  -- Most event listeners did not ask for a delay. Look up the current
+  -- prototype only when the delay could actually be used.
+  local trigger = data.event and data.trigger
+  if trigger and trigger.use_delay then
+    local prototype = GenericTrigger.GetPrototype(trigger)
+    if prototype and prototype.delayEvents and type(trigger.delay) == "number" and trigger.delay > 0 then
+      return trigger.delay
     end
   end
   return 0

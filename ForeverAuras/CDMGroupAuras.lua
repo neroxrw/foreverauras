@@ -197,6 +197,9 @@ function Group.Load(id, trigger)
 end
 
 function Group.Unload(id)
+  -- Every display unload reaches this function. Only our last subscriber
+  -- owns the event teardown.
+  if not loaded[id] then return end
   loaded[id] = nil
   if not next(loaded) then frame:UnregisterAllEvents() end
 end

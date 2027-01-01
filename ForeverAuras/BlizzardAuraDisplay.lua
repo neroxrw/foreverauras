@@ -2382,9 +2382,13 @@ function Display.AuraAnimation(data, kind)
   if animType == "none" or duration <= 0 then return "none", 0 end
   -- Gained plays its own fade; Start is its flash, and Main may not touch alpha.
   if Display.FlashSeconds(data) > 0 and (kind == "start" or animType == "pulse") then return "none", 0 end
-  return animType, duration
+  -- ForeverAuras: the size Zoom In starts from (Start Size, 1 is the icon's own size).
+  -- Below 1 the icon grows into place as before, above 1 it starts big and lands.
+  local from
+  if animType == "zoom" then from = math.min(4, math.max(0.1, tonumber(settings.scale) or 0.5)) end
+  return animType, duration, from
 end
-local function BuildAuraAnimation(native, data, kind, animType, duration)
+local function BuildAuraAnimation(native, data, kind, animType, duration, from)
   local button = native.button
   local group = button:CreateAnimationGroup()
   local function Alpha(from, to, order, seconds)
@@ -2421,7 +2425,8 @@ local function BuildAuraAnimation(native, data, kind, animType, duration)
       hold:SetFromAlpha(0); hold:SetToAlpha(0); hold:SetOrder(1); hold:SetDuration(duration)
     end
     if animType == "fade" then Alpha(0, 1, 1, duration)
-    elseif animType == "zoom" then Grow(0.5, 1, 1, duration); Alpha(0, 1, 1, duration)
+    -- An icon that starts big is seen at once: the fade takes the first third only.
+    elseif animType == "zoom" then Grow(from, 1, 1, duration); Alpha(0, 1, 1, from > 1 and duration / 3 or duration)
     elseif animType == "spin" then Turn(-360, 1, duration); Alpha(0, 1, 1, duration)
     elseif animType == "bounce" then Move(0, hop, 1, duration / 2); Move(0, -hop, 2, duration / 2) end
   else
@@ -2437,18 +2442,18 @@ local function StyleAuraAnimations(native, data)
   local button = native.button
   native.auraAnims = native.auraAnims or {}
   for _, kind in ipairs({"start", "main"}) do
-    local animType, duration = Display.AuraAnimation(data, kind)
+    local animType, duration, from = Display.AuraAnimation(data, kind)
     local current = native.auraAnims[kind]
-    if current and (current.type ~= animType or current.duration ~= duration) then
+    if current and (current.type ~= animType or current.duration ~= duration or current.from ~= from) then
       if kind == "start" then button:RemoveAuraAssignedAnimation(current.group) else button:RemoveAuraShownAnimation(current.group) end
       current.group:Stop()
       native.auraAnims[kind] = nil
       current = nil
     end
     if not current and animType ~= "none" then
-      local group = BuildAuraAnimation(native, data, kind, animType, duration)
+      local group = BuildAuraAnimation(native, data, kind, animType, duration, from)
       if kind == "start" then button:AddAuraAssignedAnimation(group) else button:AddAuraShownAnimation(group) end
-      native.auraAnims[kind] = {type = animType, duration = duration, group = group}
+      native.auraAnims[kind] = {type = animType, duration = duration, from = from, group = group}
     end
   end
 end
@@ -3839,10 +3844,6 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     rosterRead = nil
   end
   if reserve and reserve.needed then Display.WakeReserve() end
-  -- ForeverAuras (1.3.6-dev.1, Astra's nameplate combat-end review): what a
-  -- unit refresh is asked to do and what it visits, counted into the hitch
-  -- capture only (/fa phitch); nothing here runs when no capture is active.
-  local counting = false
   -- ForeverAuras (1.3.6-dev.12, Astra's dev.10 review): changedUnit is one
   -- token (a string) or a SET of tokens (a table, from the restriction-end
   -- drain), refreshed in this one pass; the instances it names are selected
@@ -3870,19 +3871,12 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
   local placementOnly = unitFramesByToken and fullPass and not unitChanged and not owed
     and (frameMode == "UNITFRAME" or directGlow) and groupModes[trigger.unit] and not pending[region] and not lockedHide[region]
     and not native.applying and not native.instanceQueue and InCombatLockdown() and not IsPreview()
-  local selected = 0
-  if counting then
-    local what = "all tokens"
-    if tokenSet then local n = 0; for _ in pairs(tokenSet) do n = n + 1 end; what = ("%d owed tokens, one pass"):format(n)
-    elseif changedUnit then what = "one token" elseif removedUnit then what = "one removed" end
-
-       -- (1.3.6-dev.17, diagnostic) the display
-  end
   -- A single public plate token has a fixed slot. Other modes can still
   -- have outstanding name or layout work on earlier slots.
   local first = memberIndex or (plateIndex and not fields and not native.screenMemberMode and plateIndex) or 1
   -- These depend on the settings alone: asked once, not for every member.
   local layoutRead, wraps, compact
+  local unitFrames, nameplates
   for position = first, memberIndex or #(plateIndices or native.instances) do
     local index = plateIndices and plateIndices[position] or position
     local instance = native.instances[index]
@@ -3913,14 +3907,12 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
     elseif changedUnit and not (tokenSet and unit ~= nil and tokenSet[unit] or unit == changedUnit) then
       -- not selected: nothing is asked of this instance
     elseif instance.timeTail and Display.KeepTimeTail(instance, region, unit, unitChanged, IsPreview() or editorRetaining, worldRefresh) then
-      selected = selected + 1
     elseif instance.recipientRetry and Restricted() then
       -- A member label was refused. Do not re-enable this same host in
       -- the unit refresh that follows the name event.
       lockedUnits[region] = true
     elseif inaccessible or (placementOnly and container and container.IsProtected and container:IsProtected())
       or (not placementOnly and Locked(container)) then
-      selected = selected + 1
       -- ForeverAuras (1.3.6-dev.10/12): a targeted event owes work for the
       -- token it could not serve; a full refresh (no token) still marks the
       -- whole region as before.
@@ -3939,14 +3931,8 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         and not instance.retainedMuted and not instance.previewMuted then
         -- Discovery and resize ask for placement only. Retry that same pass after
         -- lockdown. A roster change or a failed content update still wins.
-        if counting and not lockedUnits[region] then native.faUnitRetryNote = "main frame placement" end
         lockedUnits[region] = lockedUnits[region] or "placement"
       else
-        if counting and lockedUnits[region] ~= true then
-          native.faUnitRetryNote = inaccessible and "main frame inaccessible"
-            or unitChanged and "binding while locked" or not instance.visible and "hidden frame locked"
-            or not placementOnly and "full pass while locked" or "main binding unsettled"
-        end
         lockedUnits[region] = true
       end
 
@@ -3968,20 +3954,16 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
         end
       end
       if unitChanged and Display.BuildReporting and Display.BuildReporting() then CombatBuildReport(("%s: container %d is locked: content refresh requests accepted %d, refused %d (the full refresh waits for restrictions to end)"):format(tostring(data.id), index, accepted, refused)) end
-      if counting and (accepted > 0 or refused > 0) then
-
-
-      end
     else
-      selected = selected + 1
-      -- In a Modern Aura Group the group's mode decides (screen, unit frames or
-      -- nameplates); the display's own anchor is not used for its auras.
-      local unitFrames, nameplates
-      if Display.FlowGroup(data) then
-        unitFrames, nameplates = frameMode == "UNITFRAME", frameMode == "NAMEPLATE"
-      else
-        unitFrames = data.anchorFrameType == "UNITFRAME"
-        nameplates = not unitFrames and Display.UsesNameplates(data)
+      -- Group mode overrides the display anchor. Use this pass's trigger,
+      -- just as UnitEligible does. Never carry the answer across refreshes.
+      if unitFrames == nil then
+        if Display.FlowGroup(data) then
+          unitFrames, nameplates = frameMode == "UNITFRAME", frameMode == "NAMEPLATE"
+        else
+          unitFrames = data.anchorFrameType == "UNITFRAME"
+          nameplates = not unitFrames and Display.ModeUsesNameplates(data, trigger.unit)
+        end
       end
       local anchorFrame
       if unit then
@@ -4287,8 +4269,9 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
       -- flash together, though none is new. The container stays hidden until
       -- those flashes have run. A Start animation (StyleAuraAnimations) does
       -- play then, as a display's own Start plays when it first shows.
-      local flashLength = Display.FlashLength(data)
-      if shown and flashLength > 0 and (container.faEnabled ~= true or not unchanged or unitChanged) then
+      local flashLength = shown and (container.faEnabled ~= true or not unchanged or unitChanged)
+        and Display.FlashLength(data)
+      if flashLength and flashLength > 0 then
         instance.settleUntil = GetTime() + flashLength + 0.2
         container.faAtOnce = GetTime()
         C_Timer.After(flashLength + 0.3, function()
@@ -4408,17 +4391,10 @@ local function RefreshUnits(region, removedUnit, changedUnit, unitChanged, plate
             local m = instance.single.missing
             set[index] = set[index] or {instance=instance,unit=unit,missing=m,reader=m.sharedReminder}
             lockedUnits[region] = set
-            if counting then native.faUnitRetryNote = "shared reminder access" end
           else
-            if counting and not debt then native.faUnitRetryNote = "shared reminder placement" end
             lockedUnits[region] = debt or "placement"
           end
         else
-          if counting and lockedUnits[region] ~= true then
-            native.faUnitRetryNote = flowReady == false and "flow shadow" or unitChanged and "changed unit"
-              or not shown and "hidden reminder" or not unchanged and "binding changed"
-              or singleRetry == "placement" and "placement with other work" or "reminder pending"
-          end
           lockedUnits[region] = true
         end
       end
@@ -6916,14 +6892,28 @@ end
 -- Trigger.LoadDisplays has updated the display. If that did not show it, it is
 -- bound while hidden, as always, so that it is ready to be shown in combat.
 function Display.FinishLoading(region)
-  if region.faBindOwed and region.faBindOwed == region.blizzardAuraDisplay then RefreshUnits(region) end
+  if region.faBindOwed and region.faBindOwed == region.blizzardAuraDisplay then
+    -- Its Dynamic Group still waits for the other displays of this scan. When it goes on it
+    -- shows this one, which binds it (OnShow). Here as well would be all of its units twice.
+    local late = Display.lateBinds
+    if late then late[#late + 1] = region; return end
+    RefreshUnits(region)
+  end
   region.faBindOwed = nil
+end
+-- After the groups have gone on: those that were not shown by that are bound hidden, as always.
+function Display.FinishLateBinds(late)
+  for _, region in ipairs(late) do
+    if region.faBindOwed and region.faBindOwed == region.blizzardAuraDisplay then xpcall(RefreshUnits, geterrorhandler(), region) end
+    region.faBindOwed = nil
+  end
 end
 
 function Display.Activate(region, data)
   -- Set by Trigger.LoadDisplays, which updates the display right after this.
-  local loading = region.faLoading == true
-  region.faLoading = nil
+  -- With the answer whether its settings can be drawn. Anybody else has to ask.
+  local loading, valid = region.faLoading == true, region.faLoadValid
+  region.faLoading, region.faLoadValid = nil, nil
   if not Display.Enabled(data) then Display.Release(region); return end
   if region.faFrameReader and region.faFrameReader.asleep then Display.FrameReaderWake(region, data) end
   if WaitingForRetry(region) then retryAfterRestrictions[region] = data; return end
@@ -6980,7 +6970,8 @@ function Display.Activate(region, data)
   -- Active displays receive both scale events. Unloaded permanent bars
   -- need to catch up once, keeping live instances until restrictions end.
   local staleScale = native and native.permanentBars and native.permanentBars.scaleEvent ~= Display.permanentScaleEvent
-  if native and native.data == data and not native.leadingStale and not native.editorApplyOwed and (not pending[region] or ownRepair or repack) and not native.rebuildFresh and Display.Validate(data) == nil
+  if native and native.data == data and not native.leadingStale and not native.editorApplyOwed and (not pending[region] or ownRepair or repack) and not native.rebuildFresh
+    and (valid or valid == nil and Display.Validate(data) == nil)
     and (not staleScale or Restricted())
     and (Restricted() or not Display.ListSignature or native.listSignature == Display.ListSignature(data))
     and (not native.memberBarTail or Display.CanKeepMemberBar(native, data))
@@ -7315,31 +7306,8 @@ function Display.Modify(region, data)
   Private.AuraWarnings.UpdateWarning(data.uid, "blizzard_aura_flow_member", flowProblem and "warning" or nil, flowProblem)
   local selectionProblem = RemainingSelectionProblem(data)
   Private.AuraWarnings.UpdateWarning(data.uid, "blizzard_aura_remaining_selection", selectionProblem and "warning" or nil, selectionProblem)
-  local afterGate = Display.FlowAfterGateProblem and Display.FlowAfterGateProblem(data)
-  Private.AuraWarnings.UpdateWarning(data.uid, "blizzard_aura_flow_after_gate", afterGate and "warning" or nil, afterGate)
-  -- ForeverAuras: the order of a Modern Aura Group decides that warning for
-  -- every member, and reordering changes the group, not the members: their
-  -- warnings are refreshed here (rc.29 review: a warning stayed after the
-  -- member was moved before the filtered one).
-  -- A member's own filters decide the warning for the other members too (a
-  -- second gated member of the row), so when a member's filters start or stop
-  -- gating it, its row's members are refreshed as well (not on every rebuild:
-  -- a large pack's load would check every member for every member).
-  local warnGroup = (data.regionType == "group" and data.blizzardFlow) and data or nil
-  if not warnGroup and Display.FlowGated then
-    local gated = Display.FlowGated(data)
-    if region.flowGatedWarned ~= nil and region.flowGatedWarned ~= gated then warnGroup = Display.FlowGroup(data) end
-    region.flowGatedWarned = gated
-  end
-  if warnGroup and Display.FlowAfterGateProblem then
-    for _, childID in ipairs(warnGroup.controlledChildren or {}) do
-      local child = childID ~= data.id and WeakAuras.GetData(childID)
-      if child then
-        local childProblem = Display.FlowAfterGateProblem(child)
-        Private.AuraWarnings.UpdateWarning(child.uid, "blizzard_aura_flow_after_gate", childProblem and "warning" or nil, childProblem)
-      end
-    end
-  end
+  -- ForeverAuras (1.4.86): the badge "Two auras in this row use time or stack filters" is gone. It also
+  -- showed on rows whose displays load on different bosses and never meet.
   -- ForeverAuras: a refused windowed countdown (SecretAuraAppearance.lua,
   -- BindText) is reported again by the build that follows, if it is still
   -- refused; a display whose Remaining Time filter was removed drops it here
@@ -8952,8 +8920,6 @@ events:SetScript("OnEvent", function(_, event, unit, state)
   local exitFrames
   for region, reason in pairs(lockedUnits) do
     lockedUnits[region] = nil
-    local retryNote = region.blizzardAuraDisplay and region.blizzardAuraDisplay.faUnitRetryNote
-    if retryNote then region.blizzardAuraDisplay.faUnitRetryNote = nil end
     -- (1.3.6-dev.12) a full pass covers the region's owed tokens too (RefreshUnits drops them)
     if region.blizzardAuraDisplay and region.blizzardAuraDisplay.active then
       local repairs = type(reason) == "table" and reason or nil

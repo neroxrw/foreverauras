@@ -736,15 +736,8 @@ local function SetPresentAlpha(native, alpha)
   end
 end
 
-local function ApplyProperty(button, data, property, value, overrides, setup)
-  -- Native aura children deny addon access while aura information is secret.
-  -- Sample icons (the preview and the static Missing icon) are the addon's own,
-  -- and a button being set up takes its look like any other set-up styling.
-  if OwnsDurationColor(data, property) then return end
-  if not setup and not button.preview and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then return end
-  local index, key = property:match('^sub%.(%d+)%.(.+)$')
+local function PaintProperty(button, data, property, index, key, value, overrides)
   if index then
-    index = tonumber(index)
     local entry = button.sharedElements and button.sharedElements[index]
     if not entry then return end
     -- Beside a time filter or a timed glow the cooldown's numbers draw the
@@ -835,6 +828,22 @@ local function ApplyProperty(button, data, property, value, overrides, setup)
     if button.countdownDefaultNumbers and button.countdownTextHolder then button.countdownTextHolder:SetShown(not value) end
   elseif property == 'fontSize' and button.mainText then SetFontSize(button.mainCountdownNumbers or button.mainText, value)
   elseif property == 'displayText' and button.mainText then button.mainText:SetText((value:gsub('%%%%', '%%'))) end
+end
+
+-- The number of the element and the name of its setting, for a property of an element.
+local function ElementProperty(property)
+  local index, key = property:match('^sub%.(%d+)%.(.+)$')
+  return index and tonumber(index), key
+end
+
+local function ApplyProperty(button, data, property, value, overrides, setup)
+  -- Native aura children deny addon access while aura information is secret.
+  -- Sample icons (the preview and the static Missing icon) are the addon's own,
+  -- and a button being set up takes its look like any other set-up styling.
+  if OwnsDurationColor(data, property) then return end
+  if not setup and not button.preview and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then return end
+  local index, key = ElementProperty(property)
+  PaintProperty(button, data, property, index, key, value, overrides)
 end
 
 -- Applies the "Aura Missing" conditions to the static Missing icon: its
@@ -958,6 +967,15 @@ local function ConditionData(region)
   return region.id and WeakAuras.GetData(region.id), nil
 end
 
+-- ForeverAuras: secretAuraConditionDirty is a list of the properties that changed while access
+-- was denied, or "all" when that is not known: everything is painted again then.
+local function OweProperty(region, property)
+  local owed = region.secretAuraConditionDirty
+  if owed == "all" then return end
+  if type(owed) ~= "table" then owed = {}; region.secretAuraConditionDirty = owed end
+  owed[property] = true
+end
+
 function Display.SetConditionProperty(region, property, ...)
   local data, native = ConditionData(region)
   if not data then return end
@@ -987,7 +1005,7 @@ function Display.SetConditionProperty(region, property, ...)
     -- styled buttons cannot be reached now and the build no longer marks
     -- itself dirty as a whole (BlizzardAuraDisplay.lua, ApplyInstance).
     if native and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then
-      region.secretAuraConditionDirty = true
+      region.secretAuraConditionDirty = "all"
       pendingAppearance[region] = true
     end
     return
@@ -996,13 +1014,17 @@ function Display.SetConditionProperty(region, property, ...)
   -- applied; RefreshConditionAppearance applies them once access returns.
   local deferred = InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()
   if deferred then
-    region.secretAuraConditionDirty = true
+    OweProperty(region, property)
     pendingAppearance[region] = true
   end
+  -- ForeverAuras: a display has at least ten buttons, and on raid frames ten for every member.
+  -- What is the same for all of them is asked once.
+  local paints = not deferred and not OwnsDurationColor(native.data, property)
+  local index, key = ElementProperty(property)
   for _, instance in ipairs(native.instances) do
     -- These are the live buttons. Missing samples below still paint immediately.
-    if not deferred then
-      for _, button in ipairs(instance.buttons) do ApplyProperty(button, native.data, property, value, region.secretAuraConditionValues) end
+    if paints then
+      for _, button in ipairs(instance.buttons) do PaintProperty(button, native.data, property, index, key, value, region.secretAuraConditionValues) end
     end
     -- The Missing look follows the same non-aura conditions.
     local missing = instance.single and instance.single.missing
@@ -1011,6 +1033,17 @@ function Display.SetConditionProperty(region, property, ...)
       Display.KeepMissingDesaturated(missing.native, native.data, region.secretAuraGates)
     end
   end
+end
+
+-- The values of the ordinary conditions over the "Aura Active = True" ones of this button.
+-- Most displays have none of those.
+local function WithKindValues(button, values)
+  local kind = button.kindConditionValues
+  if not kind or not next(kind) then return values end
+  local merged = {}
+  for key, entry in pairs(kind) do merged[key] = entry end
+  for key, entry in pairs(values) do merged[key] = entry end
+  return merged
 end
 
 -- ForeverAuras: paints one property's own look on every button of the
@@ -1024,13 +1057,13 @@ end
 -- can be painted while the live buttons are denied.
 local function PaintBaseProperty(native, region, property, saved, missingOnly)
   local values = region.secretAuraConditionValues or {}
+  local owned, index, key = OwnsDurationColor(native.data, property), ElementProperty(property)
+  local locked = InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()
   local function paint(button)
+    if owned or locked and not button.preview then return end
     local value = button.kindConditionValues and button.kindConditionValues[property]
     if value == nil then value = saved end
-    local merged = {}
-    for key, entry in pairs(button.kindConditionValues or {}) do merged[key] = entry end
-    for key, entry in pairs(values) do merged[key] = entry end
-    ApplyProperty(button, native.data, property, value, merged)
+    PaintProperty(button, native.data, property, index, key, value, WithKindValues(button, values))
   end
   for _, instance in ipairs(native.instances) do
     if not missingOnly then
@@ -1064,7 +1097,7 @@ function Display.ResetConditionProperty(region, property, ...)
   -- the restrictions end.
   if not native or not native.active then
     if native and (InCombatLockdown() or C_Secrets.ShouldAurasBeSecret()) then
-      region.secretAuraConditionDirty = true
+      region.secretAuraConditionDirty = "all"
       pendingAppearance[region] = true
     end
     return
@@ -1076,7 +1109,7 @@ function Display.ResetConditionProperty(region, property, ...)
   -- RefreshConditionAppearance once access returns. A condition that sets
   -- the property again before then supersedes it (SetConditionProperty).
   if InCombatLockdown() or C_Secrets.ShouldAurasBeSecret() then
-    region.secretAuraConditionDirty = true
+    OweProperty(region, property)
     pendingAppearance[region] = true
     region.secretAuraPendingResets = region.secretAuraPendingResets or {}
     region.secretAuraPendingResets[property] = {value = saved}
@@ -1098,8 +1131,23 @@ function Display.RefreshConditionAppearance(region)
   if region.secretAuraPresentDirty then  Display.RestyleButtons(region) end
   if not region.secretAuraConditionValues or not region.secretAuraConditionDirty then return end
 
+  local owed, values = region.secretAuraConditionDirty, region.secretAuraConditionValues
   region.secretAuraConditionDirty = nil
-  for _, instance in ipairs(native.instances) do
+  -- ForeverAuras: only the properties that changed in the fight are painted, on every button.
+  -- Those that went back to the saved setting follow below (secretAuraPendingResets). The
+  -- Missing look followed all of them at once.
+  if type(owed) == "table" then
+    for property in pairs(owed) do
+      local value = values[property]
+      if value ~= nil and not OwnsDurationColor(native.data, property) then
+        local index, key = ElementProperty(property)
+        for _, instance in ipairs(native.instances) do
+          for _, button in ipairs(instance.buttons) do PaintProperty(button, native.data, property, index, key, value, WithKindValues(button, values)) end
+        end
+      end
+    end
+  end
+  for _, instance in ipairs(owed == "all" and native.instances or {}) do
     for _, button in ipairs(instance.buttons) do
       Display.ApplyConditionAppearance(button, region, native.data)
     end

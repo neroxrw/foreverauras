@@ -807,6 +807,7 @@ every 3 events starting from 2nd and ending at 11th: 2-11/3]=]
 	L["Start Angle"] = "Start Angle"
 	L["Start Collapsed"] = "Start Collapsed"
 	L["Start of %s"] = "Start of %s"
+	L["Start Size (%)"] = "Start Size (%)"
 	L["Step Size"] = "Step Size"
 	L["Stop Motion %s"] = "Stop Motion %s"
 	L["Stop Motion Settings"] = "Stop Motion Settings"

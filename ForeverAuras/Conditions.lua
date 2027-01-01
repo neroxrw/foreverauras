@@ -305,8 +305,17 @@ function Private.ExecEnv.ScheduleCurveCheck(uid, cloneId)
 end
 
 function Private.ExecEnv.CallCustomConditionTest(uid, testFunctionNumber, ...)
-  local ok, result = xpcall(Private.ExecEnv.conditionHelpers[uid].customTestFunctions[testFunctionNumber],
-                            Private.GetErrorHandlerUid(uid, L["Condition Custom Test"]), ...)
+  -- Keep the reporter with the tests. Resolve its context only on failure
+  -- so a nested aura cannot redirect it. No extra generated upvalue.
+  local helpers = Private.ExecEnv.conditionHelpers[uid]
+  local report = helpers.reportTestError
+  if not report then
+    report = function(err)
+      return Private.GetErrorHandlerUid(uid, L["Condition Custom Test"])(err)
+    end
+    helpers.reportTestError = report
+  end
+  local ok, result = xpcall(helpers.customTestFunctions[testFunctionNumber], report, ...)
   if (ok) then
     return result
   end
@@ -1264,11 +1273,24 @@ end
 local powerCurveOps = {[">="] = true, [">"] = true, ["<="] = true, ["<"] = true, ["=="] = true, ["~="] = true}
 local powerCurveReadable = {number = true, timer = true, elapsedTimer = true, select = true, bool = true, string = true, alwaystrue = true}
 
-local function CurveTriggerKind(data, index)
+-- ForeverAuras (#304, eugals): a power the game never hides, like Combo Points, needs no curve. Its
+-- conditions can change any property.
+local function PowerNeverSecret(trigger)
+  if not (trigger.use_powertype and trigger.powertype and C_Secrets and C_Secrets.GetPowerTypeSecrecy
+      and Enum and Enum.SecrecyLevel) then return false end
+  local ok, secrecy = pcall(C_Secrets.GetPowerTypeSecrecy, trigger.powertype)
+  return ok and not issecretvalue(secrecy) and secrecy ~= nil and secrecy == Enum.SecrecyLevel.NeverSecret
+end
+
+-- includeReadable: for the editor, a second result says that it is a power the game never hides.
+local function CurveTriggerKind(data, index, includeReadable)
   local entry = type(index) == "number" and index > 0 and data.triggers[index]
   local trigger = entry and entry.trigger
   if not trigger or trigger.type ~= "unit" then return end
-  if trigger.event == "Power" and not (trigger.use_powertype and trigger.powertype == 99) then return "power" end
+  if trigger.event == "Power" and not (trigger.use_powertype and trigger.powertype == 99) then
+    if not PowerNeverSecret(trigger) then return "power" end
+    if includeReadable then return "power", true end
+  end
   if trigger.event == "Health" then return "health" end
 end
 
@@ -1594,10 +1616,10 @@ end
 
 -- What a Power or Health trigger does in combat, as filled-in lists for the trigger editor.
 function Private.CurveCombatReport(data, triggernum)
-  local kind = CurveTriggerKind(data, triggernum)
+  local kind, readable = CurveTriggerKind(data, triggernum, true)
   if not kind then return end
   local report = {works = {}, notes = {}, fails = {}}
-  if Private.BlizzardAuraDisplay.Enabled(data) then return report end
+  if not readable and Private.BlizzardAuraDisplay.Enabled(data) then return report end
   local properties = Private.GetProperties(data) or {}
   local templates = Private.GetTriggerConditions(data)
   templates[-1] = Private.GetGlobalConditions(data)
@@ -1658,6 +1680,12 @@ function Private.CurveCombatReport(data, triggernum)
   if #never > 0 then
     report.filters[#report.filters + 1] = "|cffff2020Never works as a filter:|r " .. table.concat(never, ", ")
       .. ". The game always hides this from addons. Remove the filter and add a Condition that changes Alpha; that works in and out of combat."
+  end
+  -- ForeverAuras (#304): the other filters of the trigger still count, its Conditions have no limit.
+  if readable then
+    if #report.filters == 0 then return end
+    report.readable = true
+    return report
   end
 
   for conditionNumber, condition in ipairs(data.conditions or {}) do
@@ -2035,6 +2063,7 @@ local function ResourceCheckIndex(data, templates)
 end
 
 local function ConstructConditionFunction(data)
+  Private.ExecEnv.conditionHelpers[data.uid] = nil
   local debug = false
   if (not data.conditions or #data.conditions == 0) then
     return nil
@@ -2069,7 +2098,6 @@ local function ConstructConditionFunction(data)
   table.insert(ret, "  if (not hideRegion) then\n")
   local recheckCode = {}
   if (data.conditions) then
-    Private.ExecEnv.conditionHelpers[data.uid] = nil
     for conditionNumber, condition in ipairs(data.conditions) do
       local nextIsLinked = data.conditions[conditionNumber + 1] and data.conditions[conditionNumber + 1].linked
       local additionalRecheckCode = CreateCheckCondition(data, ret, condition, conditionNumber, allConditionsTemplate, nextIsLinked, debug)
@@ -2256,11 +2284,12 @@ local function runDynamicConditionFunctions(funcs)
   for uid in pairs(funcs) do
     local id = Private.UIDtoID(uid)
     Private.StartProfileAura(id)
-    if (Private.IsAuraActive(uid) and checkConditions[uid]) then
-      local activeStates = WeakAuras.GetActiveStates(id)
+    local activeStates = Private.GetShownTriggerStates(id)
+    if activeStates and checkConditions[uid] then
       for cloneId, state in pairs(activeStates) do
         local region = WeakAuras.GetRegion(id, cloneId)
-        Private.ActivateAuraEnvironmentForRegion(region)
+        -- No callback separates this lookup from the environment binding.
+        Private.ActivateAuraEnvironment(region.id, region.cloneId, region.state, region.states, nil, region)
         checkConditions[uid](region, false)
         Private.ActivateAuraEnvironment()
       end

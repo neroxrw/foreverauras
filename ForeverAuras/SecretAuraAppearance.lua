@@ -1365,7 +1365,9 @@ function Display.StyleAppearance(native, data, ElementFrame, StyleText, StyleGlo
     if not native.bar or (native.progressTexture and native.bar == native.progressTexture.bar) then native.bar = CreateFrame("StatusBar", nil, base) end
     local bar = native.bar
     bar:ClearAllPoints(); bar:SetAllPoints(box)
-    bar:SetStatusBarTexture(data.textureSource == "LSM" and Media:Fetch("statusbar", data.texture or "Blizzard") or data.textureInput or "Interface\\Buttons\\WHITE8X8")
+    -- ForeverAuras (#308): the "Blizzard ..." power bars are atlases in a list of their own (Types.lua), as in AuraBar.lua.
+    local shared = data.textureSource == "LSM" and (Media:Fetch("statusbar_atlas", data.texture or "Blizzard", true) or Media:Fetch("statusbar", data.texture or "Blizzard"))
+    bar:SetStatusBarTexture(shared or data.textureInput or "Interface\\Buttons\\WHITE8X8")
     bar:SetStatusBarColor(unpack(data.barColor or {1, 0, 0, 1}))
     local vertical = (data.orientation or "HORIZONTAL"):find("VERTICAL", 1, true) ~= nil
     native.barWidth = math.max(4, width - (data.icon and not vertical and height or 0))
